@@ -117,6 +117,8 @@ type FnWhvRequestInterrupt = unsafe extern "system" fn(
     interrupt: *const WhvInterruptControl,
     interrupt_control_size: u32,
 ) -> HResult;
+type FnWhvCancelRunVirtualProcessor =
+    unsafe extern "system" fn(partition: WhvPartitionHandle, vp_index: u32, flags: u32) -> HResult;
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy)]
@@ -213,6 +215,7 @@ struct WhpxApi {
     set_vp_regs: FnWhvSetVirtualProcessorRegisters,
     run_vp: FnWhvRunVirtualProcessor,
     request_interrupt: Option<FnWhvRequestInterrupt>,
+    cancel_vp: Option<FnWhvCancelRunVirtualProcessor>,
 }
 
 unsafe fn sym<T: Copy>(module: HModule, name: &'static [u8]) -> Result<T, HvError> {
@@ -244,6 +247,7 @@ impl WhpxApi {
                 set_vp_regs: sym(module, b"WHvSetVirtualProcessorRegisters\0")?,
                 run_vp: sym(module, b"WHvRunVirtualProcessor\0")?,
                 request_interrupt: sym(module, b"WHvRequestInterrupt\0").ok(),
+                cancel_vp: sym(module, b"WHvCancelRunVirtualProcessor\0").ok(),
             })
         }
     }
@@ -276,6 +280,11 @@ pub struct WhpxPartition {
     api: WhpxApi,
     handle: WhvPartitionHandle,
 }
+
+// Per WHPX docs, WHvRequestInterrupt and WHvCancelRunVirtualProcessor are thread-safe
+// while WHvRunVirtualProcessor executes on another thread.
+unsafe impl Send for WhpxPartition {}
+unsafe impl Sync for WhpxPartition {}
 
 impl WhpxPartition {
     /// Create and initialize a WHPX partition with `vcpu_count` virtual processors.
@@ -433,6 +442,22 @@ impl WhpxPartition {
         if hr < 0 {
             return Err(HvError::Io(format!(
                 "WHvRequestInterrupt failed: {hr:#010x}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Cancel a blocked `WHvRunVirtualProcessor` call from another thread.
+    pub fn cancel_vp(&self, vp_index: u32) -> Result<(), HvError> {
+        let Some(func) = self.api.cancel_vp else {
+            return Err(HvError::Unavailable(
+                "WHvCancelRunVirtualProcessor unavailable".into(),
+            ));
+        };
+        let hr = unsafe { func(self.handle, vp_index, 0) };
+        if hr < 0 {
+            return Err(HvError::Io(format!(
+                "WHvCancelRunVirtualProcessor failed: {hr:#010x}"
             )));
         }
         Ok(())

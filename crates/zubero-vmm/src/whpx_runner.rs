@@ -4,13 +4,16 @@
 
 use crate::serial::{COM1_BASE, COM1_END};
 use crate::{VmInstance, VmmError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use zubero_arch::x86_64;
 use zubero_hv::whpx::{
-    is_hypervisor_present, WhpxPartition, WhvRegisterValue, WHV_RUN_VP_EXIT_REASON_X64_HLT,
-    WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS, WHV_X64_REGISTER_CR0, WHV_X64_REGISTER_CR3,
-    WHV_X64_REGISTER_CR4, WHV_X64_REGISTER_CS, WHV_X64_REGISTER_DS, WHV_X64_REGISTER_EFER,
-    WHV_X64_REGISTER_ES, WHV_X64_REGISTER_GDTR, WHV_X64_REGISTER_RAX, WHV_X64_REGISTER_RFLAGS,
-    WHV_X64_REGISTER_RIP, WHV_X64_REGISTER_RSI, WHV_X64_REGISTER_RSP, WHV_X64_REGISTER_SS,
+    is_hypervisor_present, WhpxPartition, WhvRegisterValue, WHV_RUN_VP_EXIT_REASON_CANCELED,
+    WHV_RUN_VP_EXIT_REASON_X64_HLT, WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS,
+    WHV_X64_REGISTER_CR0, WHV_X64_REGISTER_CR3, WHV_X64_REGISTER_CR4, WHV_X64_REGISTER_CS,
+    WHV_X64_REGISTER_DS, WHV_X64_REGISTER_EFER, WHV_X64_REGISTER_ES, WHV_X64_REGISTER_GDTR,
+    WHV_X64_REGISTER_RAX, WHV_X64_REGISTER_RFLAGS, WHV_X64_REGISTER_RIP, WHV_X64_REGISTER_RSI,
+    WHV_X64_REGISTER_RSP, WHV_X64_REGISTER_SS,
 };
 use zubero_mem::PAGE_SIZE;
 
@@ -115,7 +118,7 @@ fn run_exit_loop(
                     .map_err(|e| VmmError::Io(e.to_string()))?;
                 }
             }
-            WHV_RUN_VP_EXIT_REASON_X64_HLT => break,
+            WHV_RUN_VP_EXIT_REASON_X64_HLT | WHV_RUN_VP_EXIT_REASON_CANCELED => break,
             other => {
                 let (gpa, gva) = exit.memory_access_addrs();
                 return Err(VmmError::Io(format!(
@@ -191,9 +194,30 @@ pub fn boot_loaded_kernel(
     let guest = &mut backing[start..start + ram_bytes];
     vm.mem.read_bytes(0, guest)?;
 
-    let part = WhpxPartition::with_options(1, true).map_err(|e| VmmError::Io(e.to_string()))?;
+    let part =
+        Arc::new(WhpxPartition::with_options(1, true).map_err(|e| VmmError::Io(e.to_string()))?);
     part.map_guest_ram(guest.as_ptr(), 0, ram_bytes as u64)
         .map_err(|e| VmmError::Io(e.to_string()))?;
     init_long_mode_regs(&part, kernel_addr + 0x200)?;
-    run_exit_loop(&part, vm, max_exits, true)
+
+    // Background 100 Hz timer IRQ (vector 0x20) + 12s watchdog cancel so run_vp never hangs.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let part_bg = Arc::clone(&part);
+    let timer_thread = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !stop_bg.load(Ordering::Acquire) {
+            if start.elapsed() >= std::time::Duration::from_secs(12) {
+                let _ = part_bg.cancel_vp(0);
+                break;
+            }
+            let _ = part_bg.request_interrupt(0, 0x20);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    let res = run_exit_loop(&part, vm, max_exits, true);
+    stop.store(true, Ordering::Release);
+    let _ = timer_thread.join();
+    res
 }
