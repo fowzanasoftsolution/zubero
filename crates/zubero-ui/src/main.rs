@@ -29,8 +29,8 @@ fn main() {
         i += 1;
     }
 
-    if let Some(addr) = control_addr {
-        match send_control(&addr, &ControlRequest::GetStatus) {
+    if let Some(ref addr) = control_addr {
+        match send_control(addr, &ControlRequest::GetStatus) {
             Ok(resp) => println!("vmm status: {resp:?}"),
             Err(e) => {
                 eprintln!("failed to query vmm at {addr}: {e}");
@@ -38,8 +38,8 @@ fn main() {
             }
         }
     }
-    if let Some(addr) = gpu_addr {
-        match send_gpu(&addr, &GpuCommand::Ping) {
+    if let Some(ref addr) = gpu_addr {
+        match send_gpu(addr, &GpuCommand::Ping) {
             Ok(resp) => println!("gpu-worker ping: {resp:?}"),
             Err(e) => {
                 eprintln!("failed to ping gpu-worker at {addr}: {e}");
