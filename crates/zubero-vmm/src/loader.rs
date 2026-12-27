@@ -31,13 +31,38 @@ pub fn load_x86_64_kernel(
     initrd_bytes: Option<&[u8]>,
     cmdline: &str,
 ) -> Result<LoadedKernel, VmmError> {
+    load_x86_64_kernel_with_bootconfig(mem, ram_bytes, kernel_bytes, initrd_bytes, cmdline, None)
+}
+
+/// Same as `load_x86_64_kernel`, optionally appending an encoded Android `bootconfig` trailer
+/// to `initrd` and ensuring `bootconfig` is present on the kernel command line.
+pub fn load_x86_64_kernel_with_bootconfig(
+    mem: &mut GuestMemoryMap,
+    ram_bytes: u64,
+    kernel_bytes: &[u8],
+    initrd_bytes: Option<&[u8]>,
+    cmdline: &str,
+    bootconfig: Option<&[u8]>,
+) -> Result<LoadedKernel, VmmError> {
+    let mut bz_header_src: Option<&[u8]> = None;
     let (format, payload, embedded_initrd): (&'static str, &[u8], Option<&[u8]>) =
         if let Ok(hdr) = BootImageHeader::parse(kernel_bytes) {
             let (k, r) = hdr
                 .extract_payloads(kernel_bytes)
                 .map_err(|e| VmmError::InvalidConfig(e.to_string()))?;
-            ("boot.img", k, if r.is_empty() { None } else { Some(r) })
+            let k_payload = if let Ok(info) = BzImageInfo::parse(k) {
+                bz_header_src = Some(k);
+                info.payload(k)
+            } else {
+                k
+            };
+            (
+                "boot.img",
+                k_payload,
+                if r.is_empty() { None } else { Some(r) },
+            )
         } else if let Ok(info) = BzImageInfo::parse(kernel_bytes) {
+            bz_header_src = Some(kernel_bytes);
             ("bzImage", info.payload(kernel_bytes), None)
         } else {
             ("raw", kernel_bytes, None)
@@ -47,15 +72,29 @@ pub fn load_x86_64_kernel(
     mem.write_bytes(kernel_addr, payload)?;
 
     let effective_initrd = initrd_bytes.or(embedded_initrd);
-    let (initrd_addr, initrd_size) = if let Some(rd) = effective_initrd {
+    let has_bc = bootconfig.is_some_and(|bc| !bc.is_empty());
+    let (initrd_addr, initrd_size) = if effective_initrd.is_some() || has_bc {
         let addr = align_up(kernel_addr + payload.len() as u64, PAGE_SIZE as u64);
-        mem.write_bytes(addr, rd)?;
-        (addr, rd.len())
+        let mut total = 0usize;
+        if let Some(rd) = effective_initrd {
+            mem.write_bytes(addr, rd)?;
+            total += rd.len();
+        }
+        if let Some(bc) = bootconfig.filter(|b| !b.is_empty()) {
+            mem.write_bytes(addr + total as u64, bc)?;
+            total += bc.len();
+        }
+        (addr, total)
     } else {
         (0, 0)
     };
 
-    let cmd_bytes = cmdline.as_bytes();
+    let effective_cmdline = if has_bc && !cmdline.split_whitespace().any(|t| t == "bootconfig") {
+        format!("{cmdline} bootconfig")
+    } else {
+        cmdline.to_string()
+    };
+    let cmd_bytes = effective_cmdline.as_bytes();
     if cmd_bytes.len() + 1 >= x86_64::layout::CMDLINE_MAX_SIZE {
         return Err(VmmError::InvalidConfig("cmdline exceeds 4 KiB".into()));
     }
@@ -71,17 +110,19 @@ pub fn load_x86_64_kernel(
         &e820,
     );
     // For bzImage, preserve the kernel's own setup_header metadata before our overrides.
-    if format == "bzImage" && kernel_bytes.len() >= 0x290 {
-        let hdr_end = 0x202 + kernel_bytes[0x201] as usize;
-        let copy_end = hdr_end.min(0x290).min(kernel_bytes.len());
-        bp[0x1F1..copy_end].copy_from_slice(&kernel_bytes[0x1F1..copy_end]);
-        // Re-apply VMM-owned boot fields.
-        bp[0x210] = 0xFF; // type_of_loader = undefined/custom VMM
-        bp[0x211] |= 0x81; // LOADED_HIGH | CAN_USE_HEAP
-        bp[0x218..0x21C].copy_from_slice(&(initrd_addr as u32).to_le_bytes());
-        bp[0x21C..0x220].copy_from_slice(&(initrd_size as u32).to_le_bytes());
-        bp[0x228..0x22C].copy_from_slice(&(x86_64::layout::CMDLINE_ADDR as u32).to_le_bytes());
-        bp[0x238..0x23C].copy_from_slice(&((cmd_bytes.len() + 1) as u32).to_le_bytes());
+    if let Some(src) = bz_header_src {
+        if src.len() >= 0x290 {
+            let hdr_end = 0x202 + src[0x201] as usize;
+            let copy_end = hdr_end.min(0x290).min(src.len());
+            bp[0x1F1..copy_end].copy_from_slice(&src[0x1F1..copy_end]);
+            // Re-apply VMM-owned boot fields.
+            bp[0x210] = 0xFF; // type_of_loader = undefined/custom VMM
+            bp[0x211] |= 0x81; // LOADED_HIGH | CAN_USE_HEAP
+            bp[0x218..0x21C].copy_from_slice(&(initrd_addr as u32).to_le_bytes());
+            bp[0x21C..0x220].copy_from_slice(&(initrd_size as u32).to_le_bytes());
+            bp[0x228..0x22C].copy_from_slice(&(x86_64::layout::CMDLINE_ADDR as u32).to_le_bytes());
+            bp[0x238..0x23C].copy_from_slice(&((cmd_bytes.len() + 1) as u32).to_le_bytes());
+        }
     }
     mem.write_bytes(x86_64::layout::ZERO_PAGE_ADDR, &bp)?;
 
@@ -167,5 +208,41 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.format, "boot.img");
         assert_eq!(loaded.initrd_size, 5);
+    }
+
+    #[test]
+    fn appends_bootconfig_trailer_and_cmdline_token() {
+        let mut bz = vec![0u8; 4096];
+        bz[0x1F1] = 2;
+        bz[0x202..0x206].copy_from_slice(&BZIMAGE_HDRS_MAGIC.to_le_bytes());
+        let bc = zubero_android::build_bootconfig(&[("androidboot.hardware", "zubero")]);
+
+        let ram = 8 * 1024 * 1024;
+        let mut mem = GuestMemoryMap::new();
+        mem.add_region(GuestRegion::new(0, ram, true).unwrap())
+            .unwrap();
+        let loaded = load_x86_64_kernel_with_bootconfig(
+            &mut mem,
+            ram as u64,
+            &bz,
+            Some(b"INITRD"),
+            "console=ttyS0",
+            Some(&bc),
+        )
+        .unwrap();
+        assert_eq!(loaded.initrd_size, 6 + bc.len());
+        let mut trailer = [0u8; 12];
+        mem.read_bytes(
+            loaded.initrd_addr + loaded.initrd_size as u64 - 12,
+            &mut trailer,
+        )
+        .unwrap();
+        assert_eq!(&trailer, b"#BOOTCONFIG\n");
+
+        let mut cmd = [0u8; 32];
+        mem.read_bytes(x86_64::layout::CMDLINE_ADDR, &mut cmd)
+            .unwrap();
+        let cmd_str = std::str::from_utf8(&cmd).unwrap();
+        assert!(cmd_str.contains("bootconfig"));
     }
 }

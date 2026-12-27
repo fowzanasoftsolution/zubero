@@ -4,6 +4,40 @@ use crate::queue::{SplitVirtqueue, VirtqError};
 use std::collections::{BTreeMap, VecDeque};
 use zubero_mem::GuestMemoryMap;
 
+#[cfg(target_os = "windows")]
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read from disk image",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read from disk image",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
 /// Sector size for `virtio-blk`.
 pub const SECTOR_SIZE: usize = 512;
 /// `VIRTIO_BLK_T_IN` (read from device into guest RAM).
@@ -17,25 +51,59 @@ pub const VIRTIO_BLK_S_OK: u8 = 0;
 /// `VIRTIO_BLK_S_IOERR`.
 pub const VIRTIO_BLK_S_IOERR: u8 = 1;
 
-/// In-memory Copy-on-Write (`CoW`) block device backing for `virtio-blk`.
+/// `VIRTIO_BLK_F_RO` feature bit (read-only block device).
+pub const VIRTIO_BLK_F_RO: u64 = 1 << 5;
+
+/// Backing storage for `CowBlockDevice`.
+#[derive(Debug, Clone)]
+pub enum BlockBacking {
+    Memory(Vec<u8>),
+    File {
+        file: std::sync::Arc<std::fs::File>,
+        len: u64,
+    },
+}
+
+/// Copy-on-Write (`CoW`) block device backing for `virtio-blk`.
 #[derive(Debug, Clone)]
 pub struct CowBlockDevice {
-    base: Vec<u8>,
+    base: BlockBacking,
     overlay: BTreeMap<u64, [u8; SECTOR_SIZE]>,
+    pub read_only: bool,
     pub flushes: u64,
 }
 
 impl CowBlockDevice {
     pub fn new(base: Vec<u8>) -> Self {
         Self {
-            base,
+            base: BlockBacking::Memory(base),
             overlay: BTreeMap::new(),
+            read_only: false,
             flushes: 0,
         }
     }
 
+    /// Open a host file directly (no full RAM copy) with an in-memory CoW overlay.
+    pub fn from_file(path: impl AsRef<std::path::Path>, read_only: bool) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            base: BlockBacking::File {
+                file: std::sync::Arc::new(file),
+                len,
+            },
+            overlay: BTreeMap::new(),
+            read_only,
+            flushes: 0,
+        })
+    }
+
     pub fn num_sectors(&self) -> u64 {
-        (self.base.len() / SECTOR_SIZE) as u64
+        let bytes = match &self.base {
+            BlockBacking::Memory(v) => v.len() as u64,
+            BlockBacking::File { len, .. } => *len,
+        };
+        bytes / SECTOR_SIZE as u64
     }
 
     pub fn dirty_sectors(&self) -> usize {
@@ -49,14 +117,23 @@ impl CowBlockDevice {
         if let Some(ov) = self.overlay.get(&sector) {
             return Some(*ov);
         }
-        let off = sector as usize * SECTOR_SIZE;
+        let off = sector * SECTOR_SIZE as u64;
         let mut out = [0u8; SECTOR_SIZE];
-        out.copy_from_slice(&self.base[off..off + SECTOR_SIZE]);
-        Some(out)
+        match &self.base {
+            BlockBacking::Memory(v) => {
+                let o = off as usize;
+                out.copy_from_slice(&v[o..o + SECTOR_SIZE]);
+                Some(out)
+            }
+            BlockBacking::File { file, .. } => {
+                read_exact_at(file, &mut out, off).ok()?;
+                Some(out)
+            }
+        }
     }
 
     pub fn write_sector(&mut self, sector: u64, data: [u8; SECTOR_SIZE]) -> bool {
-        if sector >= self.num_sectors() {
+        if self.read_only || sector >= self.num_sectors() {
             return false;
         }
         self.overlay.insert(sector, data);
@@ -455,5 +532,30 @@ mod tests {
         let mut con = VirtioConsole::new();
         assert_eq!(con.process_tx_queue(&mut cq, &mem).unwrap(), 1);
         assert_eq!(con.tx, b"ZuberoTX");
+    }
+
+    #[test]
+    fn file_backed_cow_block_and_mmio_capacity() {
+        let path = std::env::temp_dir().join("zubero-cow-test.img");
+        let mut raw = vec![0x33u8; SECTOR_SIZE * 2];
+        raw[0] = 0x7F;
+        std::fs::write(&path, &raw).unwrap();
+
+        let mut ro = CowBlockDevice::from_file(&path, true).unwrap();
+        assert_eq!(ro.num_sectors(), 2);
+        assert_eq!(ro.read_sector(0).unwrap()[0], 0x7F);
+        assert!(!ro.write_sector(0, [0x99u8; SECTOR_SIZE]));
+
+        let mut rw = CowBlockDevice::from_file(&path, false).unwrap();
+        assert!(rw.write_sector(0, [0x99u8; SECTOR_SIZE]));
+        assert_eq!(rw.read_sector(0).unwrap()[0], 0x99);
+        assert_eq!(rw.read_sector(1).unwrap()[0], 0x33);
+
+        let mut t = crate::VirtioMmioTransport::new(crate::device_id::BLOCK, VIRTIO_BLK_F_RO);
+        t.set_blk_capacity(0x0000_0001_0000_0042);
+        assert_eq!(t.read_reg(0x100), 0x0000_0042);
+        assert_eq!(t.read_reg(0x104), 0x0000_0001);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

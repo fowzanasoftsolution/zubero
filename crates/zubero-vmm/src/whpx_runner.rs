@@ -92,20 +92,32 @@ fn try_emulate_ioapic(
     };
     pos += 1;
     let mod_bits = modrm >> 6;
+    if mod_bits == 3 {
+        return Ok(false);
+    }
     let reg_idx = (((modrm >> 3) & 0x07) | (((rex >> 2) & 1) << 3)) as u32;
     let rm_low = modrm & 0x07;
-    if rm_low == 4 && mod_bits != 3 {
-        pos += 1; // skip SIB byte
+    let mut sib_base_5 = false;
+    if rm_low == 4 {
+        let Some(&sib) = bytes.get(pos) else {
+            return Ok(false);
+        };
+        sib_base_5 = (sib & 0x07) == 5;
+        pos += 1;
     }
     let disp_len = match mod_bits {
+        0 if rm_low == 5 || sib_base_5 => 4,
         1 => 1,
         2 => 4,
         _ => 0,
     };
-    let instr_len = (pos + disp_len) as u64;
+    let instr_len = pos + disp_len;
+    if bytes.len() < instr_len {
+        return Ok(false);
+    }
     // WHV_X64_REGISTER_RAX..=R15 are contiguous 0x00..=0x0F.
     let reg_name = WHV_X64_REGISTER_RAX + reg_idx;
-    let next_rip = exit.rip() + instr_len;
+    let next_rip = exit.rip() + instr_len as u64;
     match op {
         0x89 => {
             let vals = part
@@ -154,7 +166,7 @@ fn run_exit_loop(
         last_exit = exit.exit_reason;
         match exit.exit_reason {
             WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS => {
-                let (is_write, _size, port, rax) = exit.io_port_access();
+                let (is_write, size, port, rax) = exit.io_port_access();
                 if is_write {
                     if (COM1_BASE..=COM1_END).contains(&port) {
                         let byte = (rax & 0xFF) as u8;
@@ -176,7 +188,7 @@ fn run_exit_loop(
                     .map_err(|e| VmmError::Io(e.to_string()))?;
                 } else {
                     // Return UART status, real i8254 PIT, 24-bit ACPI PM Timer (3.579545 MHz), or 0.
-                    let val = if (COM1_BASE..=COM1_END).contains(&port) {
+                    let raw = if (COM1_BASE..=COM1_END).contains(&port) {
                         vm.serial.read(port - COM1_BASE) as u64
                     } else if matches!(port, 0x40..=0x43 | 0x61) {
                         vm.pit.read(port) as u64
@@ -185,6 +197,12 @@ fn run_exit_loop(
                         (((nanos * 3_579_545) / 1_000_000_000) & 0x00FF_FFFF) as u64
                     } else {
                         0
+                    };
+                    // Preserve upper bits of RAX on 8-bit / 16-bit IN instructions.
+                    let val = match size {
+                        1 => (rax & !0xFF) | (raw & 0xFF),
+                        2 => (rax & !0xFFFF) | (raw & 0xFFFF),
+                        _ => raw,
                     };
                     let next_rip = exit.rip() + exit.instruction_length();
                     part.set_registers(
@@ -293,8 +311,18 @@ pub fn boot_loaded_kernel(
 
     let part =
         Arc::new(WhpxPartition::with_options(1, true).map_err(|e| VmmError::Io(e.to_string()))?);
-    part.map_guest_ram(guest.as_ptr(), 0, ram_bytes as u64)
+    let low_len = ram_bytes.min(x86_64::layout::PCI_MMIO_START as usize);
+    part.map_guest_ram(guest.as_ptr(), 0, low_len as u64)
         .map_err(|e| VmmError::Io(e.to_string()))?;
+    if ram_bytes > low_len {
+        let high_len = ram_bytes - low_len;
+        part.map_guest_ram(
+            unsafe { guest.as_ptr().add(low_len) },
+            x86_64::layout::HIGH_RAM_START,
+            high_len as u64,
+        )
+        .map_err(|e| VmmError::Io(e.to_string()))?;
+    }
     init_long_mode_regs(&part, kernel_addr + 0x200)?;
 
     // Watchdog cancel so run_vp always returns cleanly if the guest parks waiting for an IRQ.

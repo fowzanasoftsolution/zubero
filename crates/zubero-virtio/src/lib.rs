@@ -42,6 +42,7 @@ pub struct VirtioMmioTransport {
     pub last_notify: Option<u32>,
     pub status: u32,
     pub interrupt_status: u32,
+    pub config_space: Vec<u8>,
 }
 
 impl VirtioMmioTransport {
@@ -61,7 +62,18 @@ impl VirtioMmioTransport {
             last_notify: None,
             status: 0,
             interrupt_status: 0,
+            config_space: Vec::new(),
         }
+    }
+
+    /// Populate VirtIO MMIO device configuration space (served at `0x100..`).
+    pub fn set_config(&mut self, bytes: &[u8]) {
+        self.config_space = bytes.to_vec();
+    }
+
+    /// Set `virtio_blk_config.capacity` (number of 512-byte sectors).
+    pub fn set_blk_capacity(&mut self, sectors: u64) {
+        self.set_config(&sectors.to_le_bytes());
     }
 
     /// Take and clear the most recently notified queue index.
@@ -91,6 +103,15 @@ impl VirtioMmioTransport {
             0x44 => self.queue_ready as u32,
             0x60 => self.interrupt_status,
             0x70 => self.status,
+            off if off >= 0x100 => {
+                let idx = (off - 0x100) as usize;
+                let mut buf = [0u8; 4];
+                if idx < self.config_space.len() {
+                    let n = (self.config_space.len() - idx).min(4);
+                    buf[..n].copy_from_slice(&self.config_space[idx..idx + n]);
+                }
+                u32::from_le_bytes(buf)
+            }
             _ => 0,
         }
     }
