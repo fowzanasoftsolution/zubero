@@ -1,0 +1,13 @@
+[package]
+name = "zubero-mem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Guest physical RAM regions, bounds-checked access, and atomic dirty-page bitmap tracking for Zubero."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+memfd = []

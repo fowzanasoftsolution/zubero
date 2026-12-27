@@ -1,0 +1,17 @@
+[package]
+name = "zubero-vmm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core pure-Rust VMM orchestrating guest RAM, vCPUs, VirtIO devices, control IPC, and snapshots."
+
+[lints]
+workspace = true
+
+[dependencies]
+zubero-mem = { path = "../zubero-mem" }
+zubero-arch = { path = "../zubero-arch" }
+zubero-hv = { path = "../zubero-hv" }
+zubero-virtio = { path = "../zubero-virtio" }
+zubero-android = { path = "../zubero-android" }
+zubero-gpu-proto = { path = "../zubero-gpu-proto" }

@@ -1,0 +1,9 @@
+[package]
+name = "zubero-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android boot.img/vendor_boot.img parsers, bootconfig builder, sparse image (simg) unsparser, and ADB-over-vsock framing."
+
+[lints]
+workspace = true

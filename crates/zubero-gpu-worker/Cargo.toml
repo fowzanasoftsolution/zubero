@@ -1,0 +1,18 @@
+[package]
+name = "zubero-gpu-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sandboxed graphics worker process for Zubero (Venus / Lavapipe / 2D scanout)."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+venus = []
+gfxstream = []
+lavapipe = []
+
+[dependencies]
+zubero-gpu-proto = { path = "../zubero-gpu-proto" }

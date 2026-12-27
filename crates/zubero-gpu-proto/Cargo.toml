@@ -1,0 +1,9 @@
+[package]
+name = "zubero-gpu-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Versioned length-prefixed binary IPC protocol between zubero-vmm, zubero-gpu-worker, and zubero-ui/cli."
+
+[lints]
+workspace = true

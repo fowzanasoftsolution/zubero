@@ -1,0 +1,12 @@
+[package]
+name = "zubero-virtio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust VirtIO 1.2 split virtqueue engine, MMIO transport, and core devices for Zubero."
+
+[lints]
+workspace = true
+
+[dependencies]
+zubero-mem = { path = "../zubero-mem" }

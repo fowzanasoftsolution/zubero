@@ -1,0 +1,16 @@
+[package]
+name = "zubero-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI controller for Zubero VMM, image tools, and CI/CD automation."
+
+[lints]
+workspace = true
+
+[dependencies]
+zubero-android = { path = "../zubero-android" }
+zubero-arch = { path = "../zubero-arch" }
+zubero-gpu-proto = { path = "../zubero-gpu-proto" }
+zubero-hv = { path = "../zubero-hv" }
+zubero-vmm = { path = "../zubero-vmm" }

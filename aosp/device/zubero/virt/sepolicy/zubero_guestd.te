@@ -1,0 +1,7 @@
+type zubero_guestd, domain;
+type zubero_guestd_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(zubero_guestd)
+
+# Allow communication with host VMM over virtio-vsock for quiesced S3/PSCI snapshots
+allow zubero_guestd self:vsock_socket { create connect bind listen accept read write };

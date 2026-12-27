@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zubero-mem",
+    "crates/zubero-arch",
+    "crates/zubero-hv",
+    "crates/zubero-virtio",
+    "crates/zubero-gpu-proto",
+    "crates/zubero-gpu-worker",
+    "crates/zubero-android",
+    "crates/zubero-guestd",
+    "crates/zubero-vmm",
+    "crates/zubero-cli",
+    "crates/zubero-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"

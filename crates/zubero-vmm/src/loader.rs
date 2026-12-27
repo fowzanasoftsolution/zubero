@@ -1,0 +1,157 @@
+//! Linux `bzImage` and Android `boot.img` loader for `zubero-vmm`.
+
+use crate::VmmError;
+use zubero_android::{BootImageHeader, BzImageInfo};
+use zubero_arch::x86_64;
+use zubero_mem::{GuestMemoryMap, PAGE_SIZE};
+
+/// Summary of a loaded kernel + optional initrd ready for vCPU entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedKernel {
+    pub format: &'static str,
+    pub kernel_addr: u64,
+    pub kernel_size: usize,
+    pub initrd_addr: u64,
+    pub initrd_size: usize,
+    pub zero_page_addr: u64,
+    pub pml4_addr: u64,
+    pub gdt_addr: u64,
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    value.div_ceil(align) * align
+}
+
+/// Load a Linux `bzImage` or Android `boot.img` (v0–v4) plus optional initrd into `mem`,
+/// writing `cmdline`, `boot_params`, `E820`, `GDT`, and 4-level identity-mapped page tables.
+pub fn load_x86_64_kernel(
+    mem: &mut GuestMemoryMap,
+    ram_bytes: u64,
+    kernel_bytes: &[u8],
+    initrd_bytes: Option<&[u8]>,
+    cmdline: &str,
+) -> Result<LoadedKernel, VmmError> {
+    let (format, payload, embedded_initrd): (&'static str, &[u8], Option<&[u8]>) =
+        if let Ok(hdr) = BootImageHeader::parse(kernel_bytes) {
+            let (k, r) = hdr
+                .extract_payloads(kernel_bytes)
+                .map_err(|e| VmmError::InvalidConfig(e.to_string()))?;
+            ("boot.img", k, if r.is_empty() { None } else { Some(r) })
+        } else if let Ok(info) = BzImageInfo::parse(kernel_bytes) {
+            ("bzImage", info.payload(kernel_bytes), None)
+        } else {
+            ("raw", kernel_bytes, None)
+        };
+
+    let kernel_addr = x86_64::layout::KERNEL_START;
+    mem.write_bytes(kernel_addr, payload)?;
+
+    let effective_initrd = initrd_bytes.or(embedded_initrd);
+    let (initrd_addr, initrd_size) = if let Some(rd) = effective_initrd {
+        let addr = align_up(kernel_addr + payload.len() as u64, PAGE_SIZE as u64);
+        mem.write_bytes(addr, rd)?;
+        (addr, rd.len())
+    } else {
+        (0, 0)
+    };
+
+    let cmd_bytes = cmdline.as_bytes();
+    if cmd_bytes.len() >= x86_64::layout::CMDLINE_MAX_SIZE {
+        return Err(VmmError::InvalidConfig("cmdline exceeds 4 KiB".into()));
+    }
+    mem.write_bytes(x86_64::layout::CMDLINE_ADDR, cmd_bytes)?;
+
+    let e820 = x86_64::build_e820_map(ram_bytes);
+    let bp = x86_64::build_boot_params(
+        x86_64::layout::CMDLINE_ADDR,
+        cmd_bytes.len(),
+        initrd_addr,
+        initrd_size,
+        &e820,
+    );
+    mem.write_bytes(x86_64::layout::ZERO_PAGE_ADDR, &bp)?;
+
+    // Install long-mode GDT and identity-mapped page tables (1 GiB, 2 MiB huge pages).
+    let gdt = x86_64::build_long_mode_gdt();
+    for (i, entry) in gdt.iter().enumerate() {
+        mem.write_u64(x86_64::layout::GDT_ADDR + (i as u64) * 8, *entry)?;
+    }
+    let (pml4, pdpt, pd) =
+        x86_64::build_identity_page_tables(x86_64::layout::PDPT_ADDR, x86_64::layout::PD_ADDR);
+    for (base, table) in [
+        (x86_64::layout::PML4_ADDR, &pml4),
+        (x86_64::layout::PDPT_ADDR, &pdpt),
+        (x86_64::layout::PD_ADDR, &pd),
+    ] {
+        for (i, entry) in table.iter().enumerate() {
+            mem.write_u64(base + (i as u64) * 8, *entry)?;
+        }
+    }
+
+    Ok(LoadedKernel {
+        format,
+        kernel_addr,
+        kernel_size: payload.len(),
+        initrd_addr,
+        initrd_size,
+        zero_page_addr: x86_64::layout::ZERO_PAGE_ADDR,
+        pml4_addr: x86_64::layout::PML4_ADDR,
+        gdt_addr: x86_64::layout::GDT_ADDR,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zubero_android::{BOOT_MAGIC, BZIMAGE_HDRS_MAGIC};
+    use zubero_mem::GuestRegion;
+
+    #[test]
+    fn loads_bzimage_and_initrd_into_guest_ram() {
+        let mut bz = vec![0u8; 4096];
+        bz[0x1F1] = 2; // payload at 1536
+        bz[0x202..0x206].copy_from_slice(&BZIMAGE_HDRS_MAGIC.to_le_bytes());
+        bz[1536..1540].copy_from_slice(b"BZOK");
+
+        let ram = 8 * 1024 * 1024;
+        let mut mem = GuestMemoryMap::new();
+        mem.add_region(GuestRegion::new(0, ram, true).unwrap())
+            .unwrap();
+        let loaded =
+            load_x86_64_kernel(&mut mem, ram as u64, &bz, Some(b"INITRD"), "console=ttyS0")
+                .unwrap();
+        assert_eq!(loaded.format, "bzImage");
+        let mut sig = [0u8; 4];
+        mem.read_bytes(loaded.kernel_addr, &mut sig).unwrap();
+        assert_eq!(&sig, b"BZOK");
+        let mut rd = [0u8; 6];
+        mem.read_bytes(loaded.initrd_addr, &mut rd).unwrap();
+        assert_eq!(&rd, b"INITRD");
+    }
+
+    #[test]
+    fn loads_android_boot_img_with_embedded_ramdisk() {
+        let mut boot = vec![0u8; 4096 * 3];
+        boot[0..8].copy_from_slice(BOOT_MAGIC);
+        boot[8..12].copy_from_slice(&4u32.to_le_bytes());
+        boot[12..16].copy_from_slice(&5u32.to_le_bytes());
+        boot[40..44].copy_from_slice(&4u32.to_le_bytes());
+        boot[4096..4100].copy_from_slice(b"GKIX");
+        boot[8192..8197].copy_from_slice(b"RMDISK"[..5].as_ref());
+
+        let ram = 8 * 1024 * 1024;
+        let mut mem = GuestMemoryMap::new();
+        mem.add_region(GuestRegion::new(0, ram, true).unwrap())
+            .unwrap();
+        let loaded = load_x86_64_kernel(
+            &mut mem,
+            ram as u64,
+            &boot,
+            None,
+            "androidboot.hardware=zubero",
+        )
+        .unwrap();
+        assert_eq!(loaded.format, "boot.img");
+        assert_eq!(loaded.initrd_size, 5);
+    }
+}

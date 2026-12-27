@@ -1,0 +1,15 @@
+[package]
+name = "zubero-hv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Architecture-aware hypervisor backends for Zubero (KVM, WHPX, HVF, and software mock)."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+kvm = []
+whpx = []
+hvf = []

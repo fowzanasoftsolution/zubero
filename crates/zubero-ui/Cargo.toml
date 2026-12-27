@@ -1,0 +1,16 @@
+[package]
+name = "zubero-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop/HUD shell state, sensor simulator, keymapper, and IPC client bridge for Zubero."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+gui = []
+
+[dependencies]
+zubero-gpu-proto = { path = "../zubero-gpu-proto" }
