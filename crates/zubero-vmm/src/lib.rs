@@ -84,6 +84,7 @@ pub struct VmInstance {
     pub running: bool,
     pub paused: bool,
     pub block: CowBlockDevice,
+    pub extra_blocks: Vec<(u64, CowBlockDevice)>,
     pub console: VirtioConsole,
     pub serial: Serial16550,
     pub pit: Pit8254,
@@ -178,6 +179,7 @@ impl VmInstance {
         let probe = probe_host();
         Ok(Self {
             block: CowBlockDevice::new(vec![0u8; config.disk_bytes]),
+            extra_blocks: Vec::new(),
             console: VirtioConsole::new(),
             serial: Serial16550::new(),
             pit: Pit8254::new(),
@@ -275,6 +277,25 @@ impl VmInstance {
         Ok(exits)
     }
 
+    /// Attach a file-backed or memory-backed `CowBlockDevice` on the VirtIO MMIO bus,
+    /// returning `(mmio_base, irq, virtio_mmio_cmdline_arg)`.
+    pub fn attach_block_device(&mut self, dev: CowBlockDevice) -> (u64, u32, String) {
+        let idx = self.extra_blocks.len() as u64;
+        let base = 0xD000_1000 + idx * 0x200;
+        let irq = 10 + idx as u32;
+        let features = if dev.read_only {
+            zubero_virtio::devices::VIRTIO_BLK_F_RO
+        } else {
+            0
+        };
+        let mut transport = VirtioMmioTransport::new(device_id::BLOCK, features);
+        transport.set_blk_capacity(dev.num_sectors());
+        self.mmio_bus.register(base, 0x200, irq, transport);
+        self.extra_blocks.push((base, dev));
+        let arg = format!("virtio_mmio.device=512@{base:#x}:{irq}");
+        (base, irq, arg)
+    }
+
     /// Dispatch any pending VirtIO `QueueNotify` on the slot covering `addr`.
     pub fn dispatch_mmio_notify(&mut self, addr: u64) -> Result<usize, VmmError> {
         let Some(slot) = self.mmio_bus.find_slot_mut(addr) else {
@@ -293,11 +314,19 @@ impl VmInstance {
         q.avail_ring = slot.transport.queue_avail;
         q.used_ring = slot.transport.queue_used;
         q.ready = true;
+        let slot_base = slot.base;
         let done = match dev_id {
-            device_id::BLOCK => self
-                .block
-                .process_queue(&mut q, &self.mem)
-                .map_err(|e| VmmError::Io(e.to_string()))?,
+            device_id::BLOCK => {
+                if let Some((_, dev)) = self.extra_blocks.iter_mut().find(|(b, _)| *b == slot_base)
+                {
+                    dev.process_queue(&mut q, &self.mem)
+                        .map_err(|e| VmmError::Io(e.to_string()))?
+                } else {
+                    self.block
+                        .process_queue(&mut q, &self.mem)
+                        .map_err(|e| VmmError::Io(e.to_string()))?
+                }
+            }
             device_id::CONSOLE => self
                 .console
                 .process_tx_queue(&mut q, &self.mem)

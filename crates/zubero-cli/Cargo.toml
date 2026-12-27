@@ -13,4 +13,5 @@ zubero-android = { path = "../zubero-android" }
 zubero-arch = { path = "../zubero-arch" }
 zubero-gpu-proto = { path = "../zubero-gpu-proto" }
 zubero-hv = { path = "../zubero-hv" }
+zubero-virtio = { path = "../zubero-virtio" }
 zubero-vmm = { path = "../zubero-vmm" }

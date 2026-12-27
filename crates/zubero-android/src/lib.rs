@@ -18,6 +18,7 @@ pub enum AndroidError {
     Truncated(&'static str),
     UnsupportedVersion(u32),
     InvalidChunk(u16),
+    Io(String),
 }
 
 impl fmt::Display for AndroidError {
@@ -27,6 +28,7 @@ impl fmt::Display for AndroidError {
             Self::Truncated(what) => write!(f, "truncated {what}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported boot header version: {v}"),
             Self::InvalidChunk(c) => write!(f, "invalid sparse chunk type: {c:#x}"),
+            Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }
 }
@@ -261,6 +263,100 @@ pub fn unsparse_image(sparse: &[u8]) -> Result<Vec<u8>, AndroidError> {
         pos = payload_end;
     }
     Ok(out)
+}
+
+/// Stream-unsparse a multi-GB Android sparse image (`simg`) directly from `src` to `dst`
+/// using a fixed 64 KiB buffer without loading the image into RAM. Returns total raw bytes written.
+pub fn unsparse_to_file(src: &std::path::Path, dst: &std::path::Path) -> Result<u64, AndroidError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut reader = std::fs::File::open(src).map_err(|e| AndroidError::Io(e.to_string()))?;
+    let mut writer = std::fs::File::create(dst).map_err(|e| AndroidError::Io(e.to_string()))?;
+    let mut hdr = [0u8; 28];
+    reader
+        .read_exact(&mut hdr)
+        .map_err(|_| AndroidError::Truncated("sparse image header"))?;
+    let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    if magic != SPARSE_HEADER_MAGIC {
+        return Err(AndroidError::BadMagic("sparse image"));
+    }
+    let file_hdr_sz = u16::from_le_bytes(hdr[8..10].try_into().unwrap()) as u64;
+    let chunk_hdr_sz = u16::from_le_bytes(hdr[10..12].try_into().unwrap()) as u64;
+    let blk_sz = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as u64;
+    let total_blks = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as u64;
+    let total_chunks = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
+    let expected_len = blk_sz * total_blks;
+
+    if file_hdr_sz > 28 {
+        reader
+            .seek(SeekFrom::Start(file_hdr_sz))
+            .map_err(|e| AndroidError::Io(e.to_string()))?;
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    for _ in 0..total_chunks {
+        let mut ch = [0u8; 12];
+        reader
+            .read_exact(&mut ch)
+            .map_err(|_| AndroidError::Truncated("sparse chunk header"))?;
+        if chunk_hdr_sz > 12 {
+            reader
+                .seek(SeekFrom::Current((chunk_hdr_sz - 12) as i64))
+                .map_err(|e| AndroidError::Io(e.to_string()))?;
+        }
+        let chunk_type = u16::from_le_bytes(ch[0..2].try_into().unwrap());
+        let chunk_sz = u32::from_le_bytes(ch[4..8].try_into().unwrap()) as u64;
+        let total_sz = u32::from_le_bytes(ch[8..12].try_into().unwrap()) as u64;
+        let payload_len = total_sz.saturating_sub(chunk_hdr_sz);
+        match chunk_type {
+            CHUNK_TYPE_RAW => {
+                let mut rem = payload_len;
+                while rem > 0 {
+                    let take = (rem as usize).min(buf.len());
+                    reader
+                        .read_exact(&mut buf[..take])
+                        .map_err(|_| AndroidError::Truncated("sparse RAW payload"))?;
+                    writer
+                        .write_all(&buf[..take])
+                        .map_err(|e| AndroidError::Io(e.to_string()))?;
+                    rem -= take as u64;
+                }
+            }
+            CHUNK_TYPE_FILL => {
+                let mut word = [0u8; 4];
+                reader
+                    .read_exact(&mut word)
+                    .map_err(|_| AndroidError::Truncated("FILL chunk word"))?;
+                for chunk in buf.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&word);
+                }
+                let mut rem = chunk_sz * blk_sz;
+                while rem > 0 {
+                    let take = (rem as usize).min(buf.len());
+                    writer
+                        .write_all(&buf[..take])
+                        .map_err(|e| AndroidError::Io(e.to_string()))?;
+                    rem -= take as u64;
+                }
+            }
+            CHUNK_TYPE_DONT_CARE => {
+                writer
+                    .seek(SeekFrom::Current((chunk_sz * blk_sz) as i64))
+                    .map_err(|e| AndroidError::Io(e.to_string()))?;
+            }
+            CHUNK_TYPE_CRC32 => {
+                reader
+                    .seek(SeekFrom::Current(payload_len as i64))
+                    .map_err(|e| AndroidError::Io(e.to_string()))?;
+            }
+            other => return Err(AndroidError::InvalidChunk(other)),
+        }
+    }
+    writer
+        .set_len(expected_len)
+        .map_err(|e| AndroidError::Io(e.to_string()))?;
+    writer
+        .flush()
+        .map_err(|e| AndroidError::Io(e.to_string()))?;
+    Ok(expected_len)
 }
 
 /// ADB protocol packet header for ADB-over-`vsock`.

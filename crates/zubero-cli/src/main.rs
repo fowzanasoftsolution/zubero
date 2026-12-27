@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::net::TcpStream;
-use zubero_android::{unsparse_image, BootImageHeader, VendorBootHeader};
+use zubero_android::{BootImageHeader, VendorBootHeader};
 use zubero_arch::GuestArch;
 use zubero_gpu_proto::{read_frame, write_frame, ControlRequest, ControlResponse};
 use zubero_hv::probe_host;
@@ -75,24 +75,22 @@ fn main() {
                 eprintln!("usage: zubero-cli unsparse <input.simg> <output.raw>");
                 std::process::exit(2);
             };
-            let sparse = fs::read(input).unwrap_or_else(|e| {
-                eprintln!("failed to read {input}: {e}");
-                std::process::exit(1);
-            });
-            let raw = unsparse_image(&sparse).unwrap_or_else(|e| {
+            let written = zubero_android::unsparse_to_file(
+                std::path::Path::new(input),
+                std::path::Path::new(output),
+            )
+            .unwrap_or_else(|e| {
                 eprintln!("failed to unsparse {input}: {e}");
                 std::process::exit(1);
             });
-            fs::write(output, &raw).unwrap_or_else(|e| {
-                eprintln!("failed to write {output}: {e}");
-                std::process::exit(1);
-            });
-            println!("wrote {} bytes to {output}", raw.len());
+            println!("wrote {written} bytes to {output}");
         }
         "boot" => {
             let mut cfg = VmConfig::default();
             let mut kernel_path: Option<String> = None;
             let mut initrd_path: Option<String> = None;
+            let mut disk_paths: Vec<String> = Vec::new();
+            let mut use_bootconfig = false;
             let mut run_whpx = false;
             let mut i = 1;
             while i < args.len() {
@@ -140,6 +138,13 @@ fn main() {
                             i += 1;
                         }
                     }
+                    "--disk" => {
+                        if let Some(d) = args.get(i + 1) {
+                            disk_paths.push(d.clone());
+                            i += 1;
+                        }
+                    }
+                    "--bootconfig" => use_bootconfig = true,
                     "--dry-run" => {}
                     "--run-whpx" => run_whpx = true,
                     _ => {}
@@ -147,11 +152,23 @@ fn main() {
                 i += 1;
             }
             let ram_bytes = cfg.memory_mb * 1024 * 1024;
-            let cmdline = cfg.cmdline.clone();
+            let mut cmdline = cfg.cmdline.clone();
             let mut vm = VmInstance::new(cfg).unwrap_or_else(|e| {
                 eprintln!("boot failed: {e}");
                 std::process::exit(1);
             });
+            for dp in &disk_paths {
+                let dev = zubero_virtio::devices::CowBlockDevice::from_file(dp, true)
+                    .unwrap_or_else(|e| {
+                        eprintln!("failed to open disk {dp}: {e}");
+                        std::process::exit(1);
+                    });
+                let sectors = dev.num_sectors();
+                let (base, irq, arg) = vm.attach_block_device(dev);
+                cmdline.push(' ');
+                cmdline.push_str(&arg);
+                println!("disk attached: {dp} ({sectors} sectors, mmio={base:#x}, irq={irq})");
+            }
             if let Some(kp) = kernel_path {
                 let kbytes = fs::read(&kp).unwrap_or_else(|e| {
                     eprintln!("failed to read kernel {kp}: {e}");
@@ -163,12 +180,19 @@ fn main() {
                         std::process::exit(1);
                     })
                 });
-                let loaded = zubero_vmm::loader::load_x86_64_kernel(
+                let bc = use_bootconfig.then(|| {
+                    zubero_android::build_bootconfig(&[
+                        ("androidboot.hardware", "ranchu"),
+                        ("androidboot.console", "ttyS0"),
+                    ])
+                });
+                let loaded = zubero_vmm::loader::load_x86_64_kernel_with_bootconfig(
                     &mut vm.mem,
                     ram_bytes,
                     &kbytes,
                     rd.as_deref(),
                     &cmdline,
+                    bc.as_deref(),
                 )
                 .unwrap_or_else(|e| {
                     eprintln!("kernel load failed: {e}");

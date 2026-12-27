@@ -18,6 +18,7 @@ dependencies = [
  "zubero-arch",
  "zubero-gpu-proto",
  "zubero-hv",
+ "zubero-virtio",
  "zubero-vmm",
 ]
 
