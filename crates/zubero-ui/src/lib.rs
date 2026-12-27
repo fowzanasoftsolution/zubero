@@ -1,6 +1,8 @@
 //! HUD state, sensor simulation, keymap bindings, and frame-time tracking for `zubero-ui`.
 
 pub mod client;
+#[cfg(all(feature = "gui", target_os = "windows"))]
+pub mod win32_window;
 
 use std::collections::{BTreeMap, VecDeque};
 

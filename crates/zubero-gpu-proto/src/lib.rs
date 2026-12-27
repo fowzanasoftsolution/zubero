@@ -30,6 +30,7 @@ pub enum ControlRequest {
     RequestSnapshot { path: String },
     RestoreSnapshot { path: String },
     SetBalloonTarget { pages: u32 },
+    InjectInput { events: Vec<(u16, u16, i32)> },
 }
 
 /// Control IPC response returned by `zubero-vmm`.
@@ -304,6 +305,15 @@ impl ControlRequest {
                 p.push(7);
                 p.extend_from_slice(&pages.to_le_bytes());
             }
+            Self::InjectInput { events } => {
+                p.push(9);
+                p.extend_from_slice(&(events.len() as u32).to_le_bytes());
+                for &(t, c, v) in events {
+                    p.extend_from_slice(&t.to_le_bytes());
+                    p.extend_from_slice(&c.to_le_bytes());
+                    p.extend_from_slice(&v.to_le_bytes());
+                }
+            }
         }
         p
     }
@@ -330,6 +340,25 @@ impl ControlRequest {
             8 => Ok(Self::RestoreSnapshot {
                 path: read_str(src, &mut pos)?,
             }),
+            9 => {
+                if pos + 4 > src.len() {
+                    return Err(ProtoError::Truncated);
+                }
+                let count = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if pos + count * 8 > src.len() {
+                    return Err(ProtoError::Truncated);
+                }
+                let mut events = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let t = u16::from_le_bytes(src[pos..pos + 2].try_into().unwrap());
+                    let c = u16::from_le_bytes(src[pos + 2..pos + 4].try_into().unwrap());
+                    let v = i32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap());
+                    pos += 8;
+                    events.push((t, c, v));
+                }
+                Ok(Self::InjectInput { events })
+            }
             other => Err(ProtoError::UnknownTag(other)),
         }
     }

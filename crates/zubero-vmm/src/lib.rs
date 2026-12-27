@@ -91,6 +91,7 @@ pub struct VmInstance {
     pub ioapic: IoApic,
     pub balloon: VirtioBalloon,
     pub net: VirtioNet,
+    pub input_events: Vec<(u16, u16, i32)>,
     pub mmio_bus: MmioBus,
 }
 
@@ -184,6 +185,7 @@ impl VmInstance {
             ioapic: IoApic::new(),
             balloon: VirtioBalloon::default(),
             net: VirtioNet::default(),
+            input_events: Vec::new(),
             mmio_bus,
             backend: probe.preferred_backend,
             running: true,
@@ -218,6 +220,10 @@ impl VmInstance {
             }
             ControlRequest::SetBalloonTarget { pages } => {
                 self.balloon.set_target_pages(pages);
+                ControlResponse::Ack
+            }
+            ControlRequest::InjectInput { events } => {
+                self.input_events.extend(events);
                 ControlResponse::Ack
             }
             ControlRequest::RequestSnapshot { path } => match self.export_dirty_snapshot() {

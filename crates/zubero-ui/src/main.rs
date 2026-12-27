@@ -7,6 +7,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut control_addr: Option<String> = None;
     let mut gpu_addr: Option<String> = None;
+    let mut open_window = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -22,6 +23,7 @@ fn main() {
                     i += 1;
                 }
             }
+            "--window" => open_window = true,
             _ => {}
         }
         i += 1;
@@ -43,6 +45,32 @@ fn main() {
                 eprintln!("failed to ping gpu-worker at {addr}: {e}");
                 std::process::exit(1);
             }
+        }
+    }
+
+    if open_window {
+        #[cfg(all(feature = "gui", target_os = "windows"))]
+        {
+            let Some(g_addr) = gpu_addr.as_deref() else {
+                eprintln!("--window requires --gpu <host:port>");
+                std::process::exit(2);
+            };
+            if let Err(e) = zubero_ui::win32_window::run_window(
+                "Zubero Android Emulator",
+                g_addr,
+                control_addr.as_deref(),
+                540,
+                960,
+            ) {
+                eprintln!("window error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(all(feature = "gui", target_os = "windows")))]
+        {
+            eprintln!("rebuild with `--features gui` on Windows to open a native window");
+            std::process::exit(2);
         }
     }
 
