@@ -2,12 +2,14 @@
 
 pub mod ioapic;
 pub mod loader;
+pub mod pci;
 pub mod pit;
 pub mod serial;
 #[cfg(target_os = "windows")]
 pub mod whpx_runner;
 
 use ioapic::IoApic;
+use pci::PciHost;
 use pit::Pit8254;
 use serial::{Serial16550, COM1_BASE, COM1_END};
 use std::fmt;
@@ -93,6 +95,7 @@ pub struct VmInstance {
     pub net: VirtioNet,
     pub input_events: Vec<(u16, u16, i32)>,
     pub mmio_bus: MmioBus,
+    pub pci: PciHost,
 }
 
 impl VmInstance {
@@ -146,32 +149,53 @@ impl VmInstance {
         }
 
         let mut mmio_bus = MmioBus::new();
-        let mut primary_blk =
-            VirtioMmioTransport::new(device_id::BLOCK, zubero_virtio::VIRTIO_F_VERSION_1);
-        primary_blk.set_blk_capacity((config.disk_bytes / SECTOR_SIZE) as u64);
-        mmio_bus.register(0xD000_0000, 0x200, 5, primary_blk);
-        mmio_bus.register(
-            0xD000_0200,
-            0x200,
-            6,
+        let mut pci = PciHost::new();
+        // PCI device 1..4: built-in VirtIO devices. Extra block disks start at device 5.
+        let register_pci = |mmio_bus: &mut MmioBus,
+                            pci: &mut PciHost,
+                            dev: u8,
+                            base: u64,
+                            irq: u32,
+                            device_id: u32,
+                            transport: VirtioMmioTransport| {
+            let slot_index = mmio_bus.slots().len();
+            mmio_bus.register_pci(base, pci::VIRTIO_PCI_BAR_SIZE as u64, irq, transport);
+            pci.add_device(dev, slot_index, irq, device_id, 0x100, base as u32);
+        };
+        register_pci(
+            &mut mmio_bus,
+            &mut pci,
+            1,
+            0xD000_0000,
+            10,
+            device_id::CONSOLE,
             VirtioMmioTransport::new(device_id::CONSOLE, zubero_virtio::VIRTIO_F_VERSION_1),
         );
-        mmio_bus.register(
-            0xD000_0400,
-            0x200,
-            7,
+        register_pci(
+            &mut mmio_bus,
+            &mut pci,
+            2,
+            0xD000_4000,
+            11,
+            device_id::VSOCK,
             VirtioMmioTransport::new(device_id::VSOCK, zubero_virtio::VIRTIO_F_VERSION_1),
         );
-        mmio_bus.register(
-            0xD000_0600,
-            0x200,
-            8,
+        register_pci(
+            &mut mmio_bus,
+            &mut pci,
+            3,
+            0xD000_8000,
+            12,
+            device_id::INPUT,
             VirtioMmioTransport::new(device_id::INPUT, zubero_virtio::VIRTIO_F_VERSION_1),
         );
-        mmio_bus.register(
-            0xD000_0800,
-            0x200,
-            9,
+        register_pci(
+            &mut mmio_bus,
+            &mut pci,
+            4,
+            0xD000_C000,
+            13,
+            device_id::BALLOON,
             VirtioMmioTransport::new(device_id::BALLOON, zubero_virtio::VIRTIO_F_VERSION_1),
         );
 
@@ -187,6 +211,7 @@ impl VmInstance {
             net: VirtioNet::default(),
             input_events: Vec::new(),
             mmio_bus,
+            pci,
             backend: probe.preferred_backend,
             running: true,
             paused: false,
@@ -285,8 +310,9 @@ impl VmInstance {
     /// returning `(mmio_base, irq, virtio_mmio_cmdline_arg)`.
     pub fn attach_block_device(&mut self, dev: CowBlockDevice) -> (u64, u32, String) {
         let idx = self.extra_blocks.len() as u64;
-        let base = 0xD000_1000 + idx * 0x200;
-        let irq = 10 + idx as u32;
+        let pci_dev = 5 + idx as u8;
+        let base = 0xD001_0000 + idx * pci::VIRTIO_PCI_BAR_SIZE as u64;
+        let irq = 14 + idx as u32;
         let features = zubero_virtio::VIRTIO_F_VERSION_1
             | if dev.read_only {
                 zubero_virtio::devices::VIRTIO_BLK_F_RO
@@ -295,10 +321,36 @@ impl VmInstance {
             };
         let mut transport = VirtioMmioTransport::new(device_id::BLOCK, features);
         transport.set_blk_capacity(dev.num_sectors());
-        self.mmio_bus.register(base, 0x200, irq, transport);
+        let slot_index = self.mmio_bus.slots().len();
+        self.mmio_bus
+            .register_pci(base, pci::VIRTIO_PCI_BAR_SIZE as u64, irq, transport);
+        self.pci.add_device(
+            pci_dev,
+            slot_index,
+            irq,
+            device_id::BLOCK,
+            0x100,
+            base as u32,
+        );
         self.extra_blocks.push((base, dev));
+        // Kept for diagnostic output; the guest kernel uses PCI, not virtio-mmio.
         let arg = format!("virtio_mmio.device=512@{base:#x}:{irq}");
         (base, irq, arg)
+    }
+
+    /// Read `size` bytes from PCI configuration mechanism #1 at `offset` into the
+    /// currently addressed dword.
+    pub fn pci_config_read(&self, offset: u16, size: usize) -> u64 {
+        self.pci.config_read(offset, size)
+    }
+
+    /// Write PCI config space, updating the MMIO bus slot if BAR0 moves.
+    pub fn pci_config_write(&mut self, offset: u16, size: usize, value: u64) {
+        if let Some((slot_index, new_base)) = self.pci.config_write(offset, size, value) {
+            if let Some(slot) = self.mmio_bus.slots_mut().get_mut(slot_index) {
+                slot.base = new_base as u64;
+            }
+        }
     }
 
     /// Dispatch any pending VirtIO `QueueNotify` on the slot covering `addr`,
@@ -309,34 +361,46 @@ impl VmInstance {
             return Ok((0, None));
         };
         if slot.transport.status == 0 {
-            slot.active_queue = None;
+            for entry in &mut slot.active_queues {
+                *entry = None;
+            }
             return Ok((0, None));
         }
-        if slot.transport.take_notify().is_none() || !slot.transport.queue_ready {
+        let Some(notify_q) = slot.transport.take_notify() else {
+            return Ok((0, None));
+        };
+        let qidx = notify_q as usize;
+        let Some(qcfg) = slot.transport.queues.get(qidx).cloned() else {
+            return Ok((0, None));
+        };
+        if !qcfg.ready {
             return Ok((0, None));
         }
         let dev_id = slot.transport.device_id;
         let irq = slot.irq;
         let slot_base = slot.base;
-        let qsize = slot.transport.queue_num as u16;
+        let qsize = qcfg.queue_num as u16;
         if qsize == 0 || !qsize.is_power_of_two() {
             return Ok((0, None));
         }
-        let mut q = match slot.active_queue.take() {
+        if qidx >= slot.active_queues.len() {
+            slot.active_queues.resize(qidx + 1, None);
+        }
+        let mut q = match slot.active_queues[qidx].take() {
             Some(existing)
                 if existing.size == qsize
-                    && existing.desc_table == slot.transport.queue_desc
-                    && existing.avail_ring == slot.transport.queue_avail
-                    && existing.used_ring == slot.transport.queue_used =>
+                    && existing.desc_table == qcfg.desc
+                    && existing.avail_ring == qcfg.avail
+                    && existing.used_ring == qcfg.used =>
             {
                 existing
             }
             _ => {
                 let mut fresh =
                     SplitVirtqueue::new(qsize).map_err(|e| VmmError::Io(e.to_string()))?;
-                fresh.desc_table = slot.transport.queue_desc;
-                fresh.avail_ring = slot.transport.queue_avail;
-                fresh.used_ring = slot.transport.queue_used;
+                fresh.desc_table = qcfg.desc;
+                fresh.avail_ring = qcfg.avail;
+                fresh.used_ring = qcfg.used;
                 fresh.ready = true;
                 fresh
             }
@@ -388,7 +452,10 @@ impl VmInstance {
             _ => 0,
         };
         let raise_irq = if let Some(slot) = self.mmio_bus.find_slot_mut(addr) {
-            slot.active_queue = Some(q);
+            if qidx >= slot.active_queues.len() {
+                slot.active_queues.resize(qidx + 1, None);
+            }
+            slot.active_queues[qidx] = Some(q);
             if done > 0 {
                 slot.transport.raise_used_irq();
                 Some(irq)
@@ -803,7 +870,13 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let con_base = 0xD000_0200u64;
+        let con_base = 0xD100_0200u64;
+        vm.mmio_bus.register(
+            con_base,
+            0x200,
+            10,
+            VirtioMmioTransport::new(device_id::CONSOLE, zubero_virtio::VIRTIO_F_VERSION_1),
+        );
         let desc = 0x1_0000u64;
         let avail = 0x1_1000u64;
         let used = 0x1_2000u64;
@@ -868,7 +941,13 @@ mod tests {
             ControlResponse::Ack
         );
 
-        let in_base = 0xD000_0600u64;
+        let in_base = 0xD100_0600u64;
+        vm.mmio_bus.register(
+            in_base,
+            0x200,
+            12,
+            VirtioMmioTransport::new(device_id::INPUT, zubero_virtio::VIRTIO_F_VERSION_1),
+        );
         let desc = 0x1_0000u64;
         let avail = 0x1_1000u64;
         let used = 0x1_2000u64;

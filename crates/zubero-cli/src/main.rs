@@ -92,6 +92,7 @@ fn main() {
             let mut disk_paths: Vec<String> = Vec::new();
             let mut use_bootconfig = false;
             let mut run_whpx = false;
+            let mut run_seconds: u64 = 120;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -145,6 +146,12 @@ fn main() {
                         }
                     }
                     "--bootconfig" => use_bootconfig = true,
+                    "--run-seconds" => {
+                        if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                            run_seconds = v;
+                            i += 1;
+                        }
+                    }
                     "--dry-run" => {}
                     "--run-whpx" => run_whpx = true,
                     _ => {}
@@ -158,7 +165,7 @@ fn main() {
                 std::process::exit(1);
             });
             for dp in &disk_paths {
-                let dev = zubero_virtio::devices::CowBlockDevice::from_file(dp, true)
+                let dev = zubero_virtio::devices::CowBlockDevice::from_file(dp, false)
                     .unwrap_or_else(|e| {
                         eprintln!("failed to open disk {dp}: {e}");
                         std::process::exit(1);
@@ -213,7 +220,8 @@ fn main() {
                             &mut vm,
                             loaded.kernel_addr,
                             ram_bytes as usize,
-                            500_000,
+                            200_000_000,
+                            run_seconds,
                         ) {
                             Ok((exits, _)) => {
                                 println!("\n[WHPX stopped cleanly after {exits} exits]")

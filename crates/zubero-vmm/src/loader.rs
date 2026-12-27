@@ -74,17 +74,29 @@ pub fn load_x86_64_kernel_with_bootconfig(
     let effective_initrd = initrd_bytes.or(embedded_initrd);
     let has_bc = bootconfig.is_some_and(|bc| !bc.is_empty());
     let (initrd_addr, initrd_size) = if effective_initrd.is_some() || has_bc {
-        let addr = align_up(kernel_addr + payload.len() as u64, PAGE_SIZE as u64);
-        let mut total = 0usize;
-        if let Some(rd) = effective_initrd {
-            mem.write_bytes(addr, rd)?;
-            total += rd.len();
-        }
+        let mut total = effective_initrd.map_or(0, <[u8]>::len);
         if let Some(bc) = bootconfig.filter(|b| !b.is_empty()) {
-            mem.write_bytes(addr + total as u64, bc)?;
             total += bc.len();
         }
-        (addr, total)
+        // Place the initrd at the top of low guest RAM so the kernel decompressor
+        // and early allocations cannot overlap it, matching standard x86 loaders.
+        let low_limit = ram_bytes.min(x86_64::layout::PCI_MMIO_START);
+        let min_addr = align_up(kernel_addr + payload.len() as u64, PAGE_SIZE as u64);
+        let mut addr =
+            (low_limit.saturating_sub(total as u64) / PAGE_SIZE as u64) * PAGE_SIZE as u64;
+        if addr <= min_addr || addr + total as u64 > low_limit {
+            addr = min_addr;
+        }
+        let mut off = 0usize;
+        if let Some(rd) = effective_initrd {
+            mem.write_bytes(addr + off as u64, rd)?;
+            off += rd.len();
+        }
+        if let Some(bc) = bootconfig.filter(|b| !b.is_empty()) {
+            mem.write_bytes(addr + off as u64, bc)?;
+            off += bc.len();
+        }
+        (addr, off)
     } else {
         (0, 0)
     };

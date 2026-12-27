@@ -15,6 +15,7 @@ struct Channel {
     read_low_next: bool,
     start: Instant,
     gate: bool,
+    mode: u8,
 }
 
 impl Default for Channel {
@@ -27,6 +28,7 @@ impl Default for Channel {
             read_low_next: true,
             start: Instant::now(),
             gate: true,
+            mode: 0,
         }
     }
 }
@@ -110,6 +112,7 @@ impl Pit8254 {
                     } else {
                         ch.write_low_next = access != 2;
                         ch.read_low_next = access != 2;
+                        ch.mode = (value >> 1) & 0x07;
                     }
                 }
             }
@@ -123,6 +126,16 @@ impl Pit8254 {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Return the channel-0 reload count when programmed in a periodic mode (2 or 3).
+    pub fn channel0_period_ticks(&self) -> Option<u32> {
+        let ch = &self.channels[0];
+        if ch.gate && matches!(ch.mode, 2 | 3) && ch.reload != 0 {
+            Some(ch.reload as u32)
+        } else {
+            None
         }
     }
 
