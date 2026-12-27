@@ -1,10 +1,12 @@
 //! Core pure-Rust VMM orchestrator for Zubero.
 
 pub mod loader;
+pub mod pit;
 pub mod serial;
 #[cfg(target_os = "windows")]
 pub mod whpx_runner;
 
+use pit::Pit8254;
 use serial::{Serial16550, COM1_BASE, COM1_END};
 use std::fmt;
 use std::io::Write;
@@ -82,6 +84,7 @@ pub struct VmInstance {
     pub block: CowBlockDevice,
     pub console: VirtioConsole,
     pub serial: Serial16550,
+    pub pit: Pit8254,
     pub balloon: VirtioBalloon,
     pub net: VirtioNet,
     pub mmio_bus: MmioBus,
@@ -172,6 +175,7 @@ impl VmInstance {
             block: CowBlockDevice::new(vec![0u8; config.disk_bytes]),
             console: VirtioConsole::new(),
             serial: Serial16550::new(),
+            pit: Pit8254::new(),
             balloon: VirtioBalloon::default(),
             net: VirtioNet::default(),
             mmio_bus,

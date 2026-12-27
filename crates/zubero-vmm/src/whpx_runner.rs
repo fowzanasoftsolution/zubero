@@ -67,7 +67,11 @@ fn run_exit_loop(
 ) -> Result<(usize, String), VmmError> {
     let mut exits = 0usize;
     let mut last_exit = 0u32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     for _ in 0..max_exits {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         let exit = part.run_vp(0).map_err(|e| VmmError::Io(e.to_string()))?;
         exits += 1;
         last_exit = exit.exit_reason;
@@ -83,6 +87,8 @@ fn run_exit_loop(
                             let _ = std::io::stdout().write_all(&[byte]);
                             let _ = std::io::stdout().flush();
                         }
+                    } else if matches!(port, 0x40..=0x43 | 0x61) {
+                        vm.pit.write(port, (rax & 0xFF) as u8);
                     }
                     let next_rip = exit.rip() + exit.instruction_length();
                     part.set_registers(
@@ -92,9 +98,11 @@ fn run_exit_loop(
                     )
                     .map_err(|e| VmmError::Io(e.to_string()))?;
                 } else {
-                    // Return sensible UART status (THR empty) or 0xFF/0 for unemulated legacy ports.
+                    // Return UART status, real i8254 PIT state, or 0 for unemulated legacy ports.
                     let val = if (COM1_BASE..=COM1_END).contains(&port) {
                         vm.serial.read(port - COM1_BASE) as u64
+                    } else if matches!(port, 0x40..=0x43 | 0x61) {
+                        vm.pit.read(port) as u64
                     } else {
                         0
                     };
