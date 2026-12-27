@@ -30,8 +30,9 @@ fn main() {
             preferred_display_handle()
         );
         while server.running {
-            if let Err(e) = server.serve_one(&listener) {
-                eprintln!("zubero-gpu-worker IPC error: {e}");
+            match listener.accept() {
+                Ok((mut stream, _)) => server.handle_connection(&mut stream),
+                Err(e) => eprintln!("zubero-gpu-worker accept error: {e}"),
             }
         }
         return;

@@ -179,6 +179,28 @@ impl GpuWorkerServer {
         let resp = self.handle_command(cmd);
         write_frame(stream, &resp.encode()).map_err(|e| e.to_string())
     }
+
+    /// Serve multiple pipelined `GpuCommand` frames on a single persistent TCP connection
+    /// until the client disconnects or sends `Shutdown`.
+    pub fn handle_connection(&mut self, stream: &mut TcpStream) {
+        let _ = stream.set_nodelay(true);
+        while self.running {
+            let Ok(raw) = read_frame(stream) else {
+                break;
+            };
+            let Ok(cmd) = GpuCommand::decode(&raw) else {
+                let _ = write_frame(
+                    stream,
+                    &GpuResponse::Error("invalid command frame".into()).encode(),
+                );
+                break;
+            };
+            let resp = self.handle_command(cmd);
+            if write_frame(stream, &resp.encode()).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

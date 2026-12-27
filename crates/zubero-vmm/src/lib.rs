@@ -357,6 +357,34 @@ impl VmInstance {
                 .console
                 .process_tx_queue(&mut q, &self.mem)
                 .map_err(|e| VmmError::Io(e.to_string()))?,
+            device_id::INPUT => {
+                let mut delivered = 0usize;
+                while !self.input_events.is_empty() {
+                    let Some(chain) = q
+                        .pop_avail(&self.mem)
+                        .map_err(|e| VmmError::Io(e.to_string()))?
+                    else {
+                        break;
+                    };
+                    if let Some(desc) = chain.descriptors.first() {
+                        if desc.is_write_only() && desc.len >= 8 {
+                            let (t, c, v) = self.input_events.remove(0);
+                            let mut buf = [0u8; 8];
+                            buf[0..2].copy_from_slice(&t.to_le_bytes());
+                            buf[2..4].copy_from_slice(&c.to_le_bytes());
+                            buf[4..8].copy_from_slice(&v.to_le_bytes());
+                            self.mem.write_bytes(desc.addr, &buf)?;
+                            q.push_used(&self.mem, chain.head_index, 8)
+                                .map_err(|e| VmmError::Io(e.to_string()))?;
+                            delivered += 1;
+                            continue;
+                        }
+                    }
+                    q.push_used(&self.mem, chain.head_index, 0)
+                        .map_err(|e| VmmError::Io(e.to_string()))?;
+                }
+                delivered
+            }
             _ => 0,
         };
         let raise_irq = if let Some(slot) = self.mmio_bus.find_slot_mut(addr) {
@@ -824,6 +852,75 @@ mod tests {
         vm.run_x86_vcpu(&mut vcpu, 16).unwrap();
         assert_eq!(vm.console.tx, b"MMIO-OK");
         assert_eq!(vm.mmio_bus.read(con_base + 0x60), Some(1));
+    }
+
+    #[test]
+    fn virtio_input_drains_injected_events_to_guest_ram() {
+        let mut vm = VmInstance::new(VmConfig {
+            memory_mb: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            vm.handle_control(ControlRequest::InjectInput {
+                events: vec![(1, 30, 1)], // EV_KEY, KEY_A, down
+            }),
+            ControlResponse::Ack
+        );
+
+        let in_base = 0xD000_0600u64;
+        let desc = 0x1_0000u64;
+        let avail = 0x1_1000u64;
+        let used = 0x1_2000u64;
+        let evt_buf = 0x1_3000u64;
+
+        // Write-only 8-byte descriptor for incoming input_event.
+        vm.mem.write_u64(desc, evt_buf).unwrap();
+        vm.mem.write_u32(desc + 8, 8).unwrap();
+        vm.mem.write_u16(desc + 12, 2).unwrap(); // VRING_DESC_F_WRITE
+        vm.mem.write_u16(avail + 4, 0).unwrap();
+        vm.mem.write_u16(avail + 2, 1).unwrap();
+
+        let mut vcpu = zubero_hv::SoftwareX86Vcpu::new(
+            0,
+            vec![
+                VcpuExit::MmioWrite {
+                    addr: in_base + 0x70,
+                    data: 0x0Fu32.to_le_bytes().to_vec(),
+                },
+                VcpuExit::MmioWrite {
+                    addr: in_base + 0x38,
+                    data: 8u32.to_le_bytes().to_vec(),
+                },
+                VcpuExit::MmioWrite {
+                    addr: in_base + 0x80,
+                    data: (desc as u32).to_le_bytes().to_vec(),
+                },
+                VcpuExit::MmioWrite {
+                    addr: in_base + 0x90,
+                    data: (avail as u32).to_le_bytes().to_vec(),
+                },
+                VcpuExit::MmioWrite {
+                    addr: in_base + 0xA0,
+                    data: (used as u32).to_le_bytes().to_vec(),
+                },
+                VcpuExit::MmioWrite {
+                    addr: in_base + 0x44,
+                    data: 1u32.to_le_bytes().to_vec(),
+                },
+                VcpuExit::MmioWrite {
+                    addr: in_base + 0x50,
+                    data: 0u32.to_le_bytes().to_vec(),
+                },
+                VcpuExit::Hlt,
+            ],
+        );
+        vm.run_x86_vcpu(&mut vcpu, 16).unwrap();
+        assert!(vm.input_events.is_empty());
+        assert_eq!(vm.mem.read_u16(evt_buf).unwrap(), 1);
+        assert_eq!(vm.mem.read_u16(evt_buf + 2).unwrap(), 30);
+        assert_eq!(vm.mem.read_u32(evt_buf + 4).unwrap(), 1);
+        assert_eq!(vm.mmio_bus.read(in_base + 0x60), Some(1));
     }
 
     #[test]

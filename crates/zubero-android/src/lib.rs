@@ -388,6 +388,33 @@ impl AdbPacketHeader {
     pub fn is_valid(&self) -> bool {
         self.magic == (self.command ^ 0xFFFF_FFFF)
     }
+
+    /// Encode as the 24-byte ADB wire header.
+    pub fn to_bytes(self) -> [u8; 24] {
+        let mut b = [0u8; 24];
+        b[0..4].copy_from_slice(&self.command.to_le_bytes());
+        b[4..8].copy_from_slice(&self.arg0.to_le_bytes());
+        b[8..12].copy_from_slice(&self.arg1.to_le_bytes());
+        b[12..16].copy_from_slice(&self.data_length.to_le_bytes());
+        b[16..20].copy_from_slice(&self.data_check.to_le_bytes());
+        b[20..24].copy_from_slice(&self.magic.to_le_bytes());
+        b
+    }
+
+    /// Decode a 24-byte ADB wire header.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() < 24 {
+            return None;
+        }
+        Some(Self {
+            command: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            arg0: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            arg1: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            data_length: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            data_check: u32::from_le_bytes(b[16..20].try_into().unwrap()),
+            magic: u32::from_le_bytes(b[20..24].try_into().unwrap()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -482,5 +509,12 @@ mod tests {
         let (k, r) = hdr.extract_payloads(&boot).unwrap();
         assert_eq!(k, b"KRNL");
         assert_eq!(r, b"RMD");
+    }
+
+    #[test]
+    fn adb_packet_header_roundtrip() {
+        let hdr = AdbPacketHeader::new(0x4E58_4E43, 0x0100_0000, 4096, b"host::zubero");
+        assert!(hdr.is_valid());
+        assert_eq!(AdbPacketHeader::from_bytes(&hdr.to_bytes()), Some(hdr));
     }
 }
