@@ -2,6 +2,8 @@
 
 pub mod loader;
 pub mod serial;
+#[cfg(target_os = "windows")]
+pub mod whpx_runner;
 
 use serial::{Serial16550, COM1_BASE, COM1_END};
 use std::fmt;

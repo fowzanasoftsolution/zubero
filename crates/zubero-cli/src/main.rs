@@ -189,128 +189,25 @@ fn main() {
         "whpx-smoke" => {
             #[cfg(target_os = "windows")]
             {
-                use zubero_hv::whpx::{
-                    is_hypervisor_present, WhpxPartition, WhvRegisterValue,
-                    WHV_RUN_VP_EXIT_REASON_X64_HLT, WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS,
-                    WHV_X64_REGISTER_CR0, WHV_X64_REGISTER_CR3, WHV_X64_REGISTER_CR4,
-                    WHV_X64_REGISTER_CS, WHV_X64_REGISTER_DS, WHV_X64_REGISTER_EFER,
-                    WHV_X64_REGISTER_ES, WHV_X64_REGISTER_GDTR, WHV_X64_REGISTER_RAX,
-                    WHV_X64_REGISTER_RFLAGS, WHV_X64_REGISTER_RIP, WHV_X64_REGISTER_RSI,
-                    WHV_X64_REGISTER_RSP, WHV_X64_REGISTER_SS,
-                };
-                if !matches!(is_hypervisor_present(), Ok(true)) {
-                    eprintln!("WHPX hypervisor not enabled on host");
+                let mut vm = VmInstance::new(VmConfig {
+                    memory_mb: 4,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("vm init failed: {e}");
                     std::process::exit(1);
-                }
-                let page_size = 4096usize;
-                let guest_len = 0x10_0000usize;
-                let mut backing = vec![0u8; guest_len + page_size];
-                let start = (page_size - (backing.as_ptr() as usize % page_size)) % page_size;
-                let guest = &mut backing[start..start + guest_len];
-                let gdt = zubero_arch::x86_64::build_long_mode_gdt();
-                for (i, e) in gdt.iter().enumerate() {
-                    let off = zubero_arch::x86_64::layout::GDT_ADDR as usize + i * 8;
-                    guest[off..off + 8].copy_from_slice(&e.to_le_bytes());
-                }
-                let (pml4, pdpt, pd) = zubero_arch::x86_64::build_identity_page_tables(
-                    zubero_arch::x86_64::layout::PDPT_ADDR,
-                    zubero_arch::x86_64::layout::PD_ADDR,
-                );
-                for (base, tbl) in [
-                    (zubero_arch::x86_64::layout::PML4_ADDR as usize, &pml4),
-                    (zubero_arch::x86_64::layout::PDPT_ADDR as usize, &pdpt),
-                    (zubero_arch::x86_64::layout::PD_ADDR as usize, &pd),
-                ] {
-                    for (i, e) in tbl.iter().enumerate() {
-                        guest[base + i * 8..base + i * 8 + 8].copy_from_slice(&e.to_le_bytes());
-                    }
-                }
-                let moff = zubero_arch::x86_64::layout::ZERO_PAGE_ADDR as usize + 0x202;
-                guest[moff..moff + 4]
-                    .copy_from_slice(&zubero_arch::x86_64::LINUX_HEADER_MAGIC.to_le_bytes());
-                let entry: u64 = 0x2_0000;
+                });
                 let code: &[u8] = &[
                     0xBA, 0xF8, 0x03, 0x00, 0x00, 0x8B, 0x86, 0x02, 0x02, 0x00, 0x00, 0xEE, 0xC1,
                     0xE8, 0x08, 0xEE, 0xC1, 0xE8, 0x08, 0xEE, 0xC1, 0xE8, 0x08, 0xEE, 0xF4,
                 ];
-                guest[entry as usize..entry as usize + code.len()].copy_from_slice(code);
-
-                let part = WhpxPartition::with_options(1, false).expect("WHPX init failed");
-                part.map_guest_ram(guest.as_ptr(), 0, guest_len as u64)
-                    .expect("WHvMapGpaRange failed");
-                let cs = WhvRegisterValue::segment(
-                    0,
-                    0xFFFF_FFFF,
-                    zubero_arch::x86_64::regs::KERNEL_CS,
-                    0xA09B,
-                );
-                let ds = WhvRegisterValue::segment(
-                    0,
-                    0xFFFF_FFFF,
-                    zubero_arch::x86_64::regs::KERNEL_DS,
-                    0xC093,
-                );
-                let gdtr = WhvRegisterValue::table(
-                    (gdt.len() * 8 - 1) as u16,
-                    zubero_arch::x86_64::layout::GDT_ADDR,
-                );
-                part.set_registers(
-                    0,
-                    &[
-                        WHV_X64_REGISTER_CR0,
-                        WHV_X64_REGISTER_CR3,
-                        WHV_X64_REGISTER_CR4,
-                        WHV_X64_REGISTER_EFER,
-                        WHV_X64_REGISTER_GDTR,
-                        WHV_X64_REGISTER_CS,
-                        WHV_X64_REGISTER_DS,
-                        WHV_X64_REGISTER_ES,
-                        WHV_X64_REGISTER_SS,
-                        WHV_X64_REGISTER_RSP,
-                        WHV_X64_REGISTER_RSI,
-                        WHV_X64_REGISTER_RIP,
-                        WHV_X64_REGISTER_RFLAGS,
-                        WHV_X64_REGISTER_RAX,
-                    ],
-                    &[
-                        WhvRegisterValue::u64(zubero_arch::x86_64::regs::CR0_LONG_MODE),
-                        WhvRegisterValue::u64(zubero_arch::x86_64::layout::PML4_ADDR),
-                        WhvRegisterValue::u64(zubero_arch::x86_64::regs::CR4_PAE),
-                        WhvRegisterValue::u64(zubero_arch::x86_64::regs::EFER_LONG_MODE),
-                        gdtr,
-                        cs,
-                        ds,
-                        ds,
-                        ds,
-                        WhvRegisterValue::u64(zubero_arch::x86_64::layout::BOOT_STACK_TOP),
-                        WhvRegisterValue::u64(zubero_arch::x86_64::layout::ZERO_PAGE_ADDR),
-                        WhvRegisterValue::u64(entry),
-                        WhvRegisterValue::u64(0x2),
-                        WhvRegisterValue::u64(0),
-                    ],
+                let out = zubero_vmm::whpx_runner::run_long_mode_payload(
+                    &mut vm, 0x2_0000, code, 0x10_0000, 16,
                 )
-                .unwrap();
-                let mut out = String::new();
-                for _ in 0..16 {
-                    let exit = part.run_vp(0).unwrap();
-                    match exit.exit_reason {
-                        WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS => {
-                            let (is_write, _, port, rax) = exit.io_port_access();
-                            if is_write && (0x3F8..=0x3FF).contains(&port) {
-                                out.push((rax & 0xFF) as u8 as char);
-                            }
-                            let next = exit.rip() + exit.instruction_length();
-                            part.set_registers(
-                                0,
-                                &[WHV_X64_REGISTER_RIP],
-                                &[WhvRegisterValue::u64(next)],
-                            )
-                            .unwrap();
-                        }
-                        WHV_RUN_VP_EXIT_REASON_X64_HLT => break,
-                        other => panic!("unexpected WHPX exit: {other:#x}"),
-                    }
-                }
+                .unwrap_or_else(|e| {
+                    eprintln!("whpx-smoke failed: {e}");
+                    std::process::exit(1);
+                });
                 println!("whpx-smoke (64-bit long mode): serial={out:?}");
             }
             #[cfg(not(target_os = "windows"))]
