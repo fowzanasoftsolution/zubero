@@ -143,7 +143,8 @@ fn run_exit_loop(
 ) -> Result<(usize, String), VmmError> {
     let mut exits = 0usize;
     let mut last_exit = 0u32;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let pm_start = std::time::Instant::now();
+    let deadline = pm_start + std::time::Duration::from_secs(15);
     for _ in 0..max_exits {
         if std::time::Instant::now() >= deadline {
             break;
@@ -174,11 +175,14 @@ fn run_exit_loop(
                     )
                     .map_err(|e| VmmError::Io(e.to_string()))?;
                 } else {
-                    // Return UART status, real i8254 PIT state, or 0 for unemulated legacy ports.
+                    // Return UART status, real i8254 PIT, 24-bit ACPI PM Timer (3.579545 MHz), or 0.
                     let val = if (COM1_BASE..=COM1_END).contains(&port) {
                         vm.serial.read(port - COM1_BASE) as u64
                     } else if matches!(port, 0x40..=0x43 | 0x61) {
                         vm.pit.read(port) as u64
+                    } else if port == x86_64::layout::PM_TMR_PORT {
+                        let nanos = pm_start.elapsed().as_nanos();
+                        (((nanos * 3_579_545) / 1_000_000_000) & 0x00FF_FFFF) as u64
                     } else {
                         0
                     };

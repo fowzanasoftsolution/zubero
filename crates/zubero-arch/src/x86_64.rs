@@ -26,6 +26,8 @@ pub mod layout {
     pub const ACPI_MADT_ADDR: u64 = 0x000E_3000;
     /// Differentiated System Description Table (DSDT).
     pub const ACPI_DSDT_ADDR: u64 = 0x000E_4000;
+    /// ACPI Power Management Timer I/O port (3.579545 MHz, 24-bit).
+    pub const PM_TMR_PORT: u16 = 0xB008;
     /// Global Descriptor Table (GDT) for 64-bit long-mode entry.
     pub const GDT_ADDR: u64 = 0x0000_0500;
     /// Page Map Level 4 (PML4) for identity-mapped long mode.
@@ -229,7 +231,7 @@ pub fn build_acpi_dsdt() -> [u8; 36] {
     out
 }
 
-/// Build a minimal ACPI 5.0 `FADT` (`FACP`, 268 bytes) referencing `dsdt_addr` with HW_REDUCED_ACPI.
+/// Build a minimal ACPI 5.0 `FADT` (`FACP`, 268 bytes) referencing `dsdt_addr` and `PM_TMR_BLK`.
 pub fn build_acpi_fadt(dsdt_addr: u64) -> Vec<u8> {
     let mut out = vec![0u8; 268];
     out[0..4].copy_from_slice(b"FACP");
@@ -239,10 +241,17 @@ pub fn build_acpi_fadt(dsdt_addr: u64) -> Vec<u8> {
     out[16..24].copy_from_slice(b"ZUBEROVM");
     // Legacy 32-bit DSDT pointer at offset 40
     out[40..44].copy_from_slice(&(dsdt_addr as u32).to_le_bytes());
-    // Flags at offset 112: HW_REDUCED_ACPI (bit 20)
-    out[112..116].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    // PM_TMR_BLK (32-bit I/O port) at offset 76, PM_TMR_LEN = 4 at offset 91
+    out[76..80].copy_from_slice(&(layout::PM_TMR_PORT as u32).to_le_bytes());
+    out[91] = 4;
     // 64-bit X_DSDT pointer at offset 140
     out[140..148].copy_from_slice(&dsdt_addr.to_le_bytes());
+    // X_PM_TMR_BLK Generic Address Structure (GAS) at offset 208 (System I/O, 32-bit width)
+    out[208] = 1; // AddressSpaceID = System I/O
+    out[209] = 32; // RegisterBitWidth
+    out[210] = 0; // RegisterBitOffset
+    out[211] = 3; // AccessSize = DWORD
+    out[212..220].copy_from_slice(&(layout::PM_TMR_PORT as u64).to_le_bytes());
     out[9] = acpi_checksum(&out);
     out
 }
