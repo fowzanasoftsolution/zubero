@@ -361,9 +361,7 @@ impl VmInstance {
             return Ok((0, None));
         };
         if slot.transport.status == 0 {
-            for entry in &mut slot.active_queues {
-                *entry = None;
-            }
+            slot.active_queues.fill(None);
             return Ok((0, None));
         }
         let Some(notify_q) = slot.transport.take_notify() else {
