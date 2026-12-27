@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "windows")]
 
+use crate::ioapic::{IOAPIC_BASE, IOAPIC_END};
 use crate::serial::{COM1_BASE, COM1_END};
 use crate::{VmInstance, VmmError};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,11 +10,11 @@ use std::sync::Arc;
 use zubero_arch::x86_64;
 use zubero_hv::whpx::{
     is_hypervisor_present, WhpxPartition, WhvRegisterValue, WHV_RUN_VP_EXIT_REASON_CANCELED,
-    WHV_RUN_VP_EXIT_REASON_X64_HLT, WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS,
-    WHV_X64_REGISTER_CR0, WHV_X64_REGISTER_CR3, WHV_X64_REGISTER_CR4, WHV_X64_REGISTER_CS,
-    WHV_X64_REGISTER_DS, WHV_X64_REGISTER_EFER, WHV_X64_REGISTER_ES, WHV_X64_REGISTER_GDTR,
-    WHV_X64_REGISTER_RAX, WHV_X64_REGISTER_RFLAGS, WHV_X64_REGISTER_RIP, WHV_X64_REGISTER_RSI,
-    WHV_X64_REGISTER_RSP, WHV_X64_REGISTER_SS,
+    WHV_RUN_VP_EXIT_REASON_MEMORY_ACCESS, WHV_RUN_VP_EXIT_REASON_X64_HLT,
+    WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS, WHV_X64_REGISTER_CR0, WHV_X64_REGISTER_CR3,
+    WHV_X64_REGISTER_CR4, WHV_X64_REGISTER_CS, WHV_X64_REGISTER_DS, WHV_X64_REGISTER_EFER,
+    WHV_X64_REGISTER_ES, WHV_X64_REGISTER_GDTR, WHV_X64_REGISTER_RAX, WHV_X64_REGISTER_RFLAGS,
+    WHV_X64_REGISTER_RIP, WHV_X64_REGISTER_RSI, WHV_X64_REGISTER_RSP, WHV_X64_REGISTER_SS,
 };
 use zubero_mem::PAGE_SIZE;
 
@@ -60,6 +61,78 @@ fn init_long_mode_regs(part: &WhpxPartition, entry_rip: u64) -> Result<(), VmmEr
         ],
     )
     .map_err(|e| VmmError::Io(e.to_string()))
+}
+
+/// Decode and emulate simple 32-bit `MOV [mem], r32` (0x89) and `MOV r32, [mem]` (0x8B)
+/// instructions targeting the I/O APIC MMIO window (`0xFEC0_0000..0xFEC0_1000`).
+fn try_emulate_ioapic(
+    part: &WhpxPartition,
+    vm: &mut VmInstance,
+    exit: &zubero_hv::whpx::WhvRunVpExitContext,
+    gpa: u64,
+) -> Result<bool, VmmError> {
+    if !(IOAPIC_BASE..IOAPIC_END).contains(&gpa) {
+        return Ok(false);
+    }
+    let bytes = exit.memory_access_instr();
+    let mut pos = 0usize;
+    let mut rex = 0u8;
+    if let Some(&b) = bytes.get(pos) {
+        if (0x40..=0x4F).contains(&b) {
+            rex = b;
+            pos += 1;
+        }
+    }
+    let Some(&op) = bytes.get(pos) else {
+        return Ok(false);
+    };
+    pos += 1;
+    let Some(&modrm) = bytes.get(pos) else {
+        return Ok(false);
+    };
+    pos += 1;
+    let mod_bits = modrm >> 6;
+    let reg_idx = (((modrm >> 3) & 0x07) | (((rex >> 2) & 1) << 3)) as u32;
+    let rm_low = modrm & 0x07;
+    if rm_low == 4 && mod_bits != 3 {
+        pos += 1; // skip SIB byte
+    }
+    let disp_len = match mod_bits {
+        1 => 1,
+        2 => 4,
+        _ => 0,
+    };
+    let instr_len = (pos + disp_len) as u64;
+    // WHV_X64_REGISTER_RAX..=R15 are contiguous 0x00..=0x0F.
+    let reg_name = WHV_X64_REGISTER_RAX + reg_idx;
+    let next_rip = exit.rip() + instr_len;
+    match op {
+        0x89 => {
+            let vals = part
+                .get_registers(0, &[reg_name])
+                .map_err(|e| VmmError::Io(e.to_string()))?;
+            let val = u64::from_le_bytes(vals[0].raw[0..8].try_into().unwrap()) as u32;
+            vm.ioapic.write(gpa, val);
+            part.set_registers(
+                0,
+                &[WHV_X64_REGISTER_RIP],
+                &[WhvRegisterValue::u64(next_rip)],
+            )
+            .map_err(|e| VmmError::Io(e.to_string()))?;
+            Ok(true)
+        }
+        0x8B => {
+            let val = vm.ioapic.read(gpa) as u64;
+            part.set_registers(
+                0,
+                &[reg_name, WHV_X64_REGISTER_RIP],
+                &[WhvRegisterValue::u64(val), WhvRegisterValue::u64(next_rip)],
+            )
+            .map_err(|e| VmmError::Io(e.to_string()))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn run_exit_loop(
@@ -118,12 +191,23 @@ fn run_exit_loop(
                     .map_err(|e| VmmError::Io(e.to_string()))?;
                 }
             }
+            WHV_RUN_VP_EXIT_REASON_MEMORY_ACCESS => {
+                let (gpa, gva) = exit.memory_access_addrs();
+                if !try_emulate_ioapic(part, vm, &exit, gpa)? {
+                    return Err(VmmError::Io(format!(
+                        "WHPX unhandled MMIO after {exits} exits at rip={:#x} gpa={gpa:#x} gva={gva:#x} bytes={:02x?}",
+                        exit.rip(),
+                        exit.memory_access_instr()
+                    )));
+                }
+            }
             WHV_RUN_VP_EXIT_REASON_X64_HLT | WHV_RUN_VP_EXIT_REASON_CANCELED => break,
             other => {
                 let (gpa, gva) = exit.memory_access_addrs();
                 return Err(VmmError::Io(format!(
-                    "WHPX exit {other:#x} after {exits} exits at rip={:#x} gpa={gpa:#x} gva={gva:#x}",
-                    exit.rip()
+                    "WHPX exit {other:#x} after {exits} exits at rip={:#x} gpa={gpa:#x} gva={gva:#x} bytes={:02x?}",
+                    exit.rip(),
+                    &exit.union_bytes[0..28]
                 )));
             }
         }
@@ -200,7 +284,7 @@ pub fn boot_loaded_kernel(
         .map_err(|e| VmmError::Io(e.to_string()))?;
     init_long_mode_regs(&part, kernel_addr + 0x200)?;
 
-    // Background watchdog cancel + gentle Local APIC timer ticks after boot grace window.
+    // Background watchdog cancel so run_vp never hangs waiting on an unscheduled interrupt.
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let part_bg = Arc::clone(&part);
@@ -211,10 +295,7 @@ pub fn boot_loaded_kernel(
                 let _ = part_bg.cancel_vp(0);
                 break;
             }
-            if start.elapsed() >= std::time::Duration::from_secs(2) {
-                let _ = part_bg.request_interrupt(0, 0xEC);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     });
 

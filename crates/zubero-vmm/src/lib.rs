@@ -1,11 +1,13 @@
 //! Core pure-Rust VMM orchestrator for Zubero.
 
+pub mod ioapic;
 pub mod loader;
 pub mod pit;
 pub mod serial;
 #[cfg(target_os = "windows")]
 pub mod whpx_runner;
 
+use ioapic::IoApic;
 use pit::Pit8254;
 use serial::{Serial16550, COM1_BASE, COM1_END};
 use std::fmt;
@@ -85,6 +87,7 @@ pub struct VmInstance {
     pub console: VirtioConsole,
     pub serial: Serial16550,
     pub pit: Pit8254,
+    pub ioapic: IoApic,
     pub balloon: VirtioBalloon,
     pub net: VirtioNet,
     pub mmio_bus: MmioBus,
@@ -178,6 +181,7 @@ impl VmInstance {
             console: VirtioConsole::new(),
             serial: Serial16550::new(),
             pit: Pit8254::new(),
+            ioapic: IoApic::new(),
             balloon: VirtioBalloon::default(),
             net: VirtioNet::default(),
             mmio_bus,

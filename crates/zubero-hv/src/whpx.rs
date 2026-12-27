@@ -99,6 +99,13 @@ type FnWhvMapGpaRange = unsafe extern "system" fn(
 ) -> HResult;
 type FnWhvCreateVirtualProcessor =
     unsafe extern "system" fn(partition: WhvPartitionHandle, vp_index: u32, flags: u32) -> HResult;
+type FnWhvGetVirtualProcessorRegisters = unsafe extern "system" fn(
+    partition: WhvPartitionHandle,
+    vp_index: u32,
+    register_names: *const u32,
+    register_count: u32,
+    register_values: *mut WhvRegisterValue,
+) -> HResult;
 type FnWhvSetVirtualProcessorRegisters = unsafe extern "system" fn(
     partition: WhvPartitionHandle,
     vp_index: u32,
@@ -196,9 +203,20 @@ impl WhvRunVpExitContext {
 
     /// For `MemoryAccess`, return `(gpa, gva)`.
     pub fn memory_access_addrs(&self) -> (u64, u64) {
-        let gpa = u64::from_le_bytes(self.union_bytes[16..24].try_into().unwrap());
-        let gva = u64::from_le_bytes(self.union_bytes[24..32].try_into().unwrap());
+        let gpa = u64::from_le_bytes(self.union_bytes[24..32].try_into().unwrap());
+        let gva = u64::from_le_bytes(self.union_bytes[32..40].try_into().unwrap());
         (gpa, gva)
+    }
+
+    /// For `MemoryAccess`, return true if access is a write (`AccessType == 1`).
+    pub fn memory_access_is_write(&self) -> bool {
+        (self.union_bytes[20] & 0x03) == 1
+    }
+
+    /// For `MemoryAccess`, return the raw prefetched instruction bytes.
+    pub fn memory_access_instr(&self) -> &[u8] {
+        let count = (self.union_bytes[0] as usize).min(16);
+        &self.union_bytes[4..4 + count]
     }
 }
 
@@ -212,6 +230,7 @@ struct WhpxApi {
     setup_partition: FnWhvSetupPartition,
     map_gpa_range: FnWhvMapGpaRange,
     create_vp: FnWhvCreateVirtualProcessor,
+    get_vp_regs: FnWhvGetVirtualProcessorRegisters,
     set_vp_regs: FnWhvSetVirtualProcessorRegisters,
     run_vp: FnWhvRunVirtualProcessor,
     request_interrupt: Option<FnWhvRequestInterrupt>,
@@ -244,6 +263,7 @@ impl WhpxApi {
                 setup_partition: sym(module, b"WHvSetupPartition\0")?,
                 map_gpa_range: sym(module, b"WHvMapGpaRange\0")?,
                 create_vp: sym(module, b"WHvCreateVirtualProcessor\0")?,
+                get_vp_regs: sym(module, b"WHvGetVirtualProcessorRegisters\0")?,
                 set_vp_regs: sym(module, b"WHvSetVirtualProcessorRegisters\0")?,
                 run_vp: sym(module, b"WHvRunVirtualProcessor\0")?,
                 request_interrupt: sym(module, b"WHvRequestInterrupt\0").ok(),
@@ -370,6 +390,30 @@ impl WhpxPartition {
             return Err(HvError::Io(format!("WHvMapGpaRange failed: {hr:#010x}")));
         }
         Ok(())
+    }
+
+    /// Read one or more vCPU registers.
+    pub fn get_registers(
+        &self,
+        vp_index: u32,
+        names: &[u32],
+    ) -> Result<Vec<WhvRegisterValue>, HvError> {
+        let mut values = vec![WhvRegisterValue::u64(0); names.len()];
+        let hr = unsafe {
+            (self.api.get_vp_regs)(
+                self.handle,
+                vp_index,
+                names.as_ptr(),
+                names.len() as u32,
+                values.as_mut_ptr(),
+            )
+        };
+        if hr < 0 {
+            return Err(HvError::Io(format!(
+                "WHvGetVirtualProcessorRegisters failed: {hr:#010x}"
+            )));
+        }
+        Ok(values)
     }
 
     /// Set one or more vCPU registers.
