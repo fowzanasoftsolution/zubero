@@ -189,7 +189,7 @@ fn main() {
                             &mut vm,
                             loaded.kernel_addr,
                             ram_bytes as usize,
-                            50_000,
+                            500_000,
                         ) {
                             Ok((exits, _)) => {
                                 println!("\n[WHPX stopped cleanly after {exits} exits]")

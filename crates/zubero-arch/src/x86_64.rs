@@ -241,11 +241,26 @@ pub fn build_acpi_fadt(dsdt_addr: u64) -> Vec<u8> {
     out[16..24].copy_from_slice(b"ZUBEROVM");
     // Legacy 32-bit DSDT pointer at offset 40
     out[40..44].copy_from_slice(&(dsdt_addr as u32).to_le_bytes());
-    // PM_TMR_BLK (32-bit I/O port) at offset 76, PM_TMR_LEN = 4 at offset 91
+    // PM1a_EVT_BLK (0xB000, len 4) & PM1a_CNT_BLK (0xB004, len 2)
+    out[56..60].copy_from_slice(&0xB000u32.to_le_bytes());
+    out[64..68].copy_from_slice(&0xB004u32.to_le_bytes());
+    // PM_TMR_BLK (32-bit I/O port) at offset 76
     out[76..80].copy_from_slice(&(layout::PM_TMR_PORT as u32).to_le_bytes());
-    out[91] = 4;
-    // 64-bit X_DSDT pointer at offset 140
+    out[88] = 4; // PM1_EVT_LEN
+    out[89] = 2; // PM1_CNT_LEN
+    out[91] = 4; // PM_TMR_LEN
+                 // 64-bit X_DSDT pointer at offset 140
     out[140..148].copy_from_slice(&dsdt_addr.to_le_bytes());
+    // X_PM1a_EVT_BLK GAS at offset 148
+    out[148] = 1;
+    out[149] = 32;
+    out[151] = 2;
+    out[152..160].copy_from_slice(&0xB000u64.to_le_bytes());
+    // X_PM1a_CNT_BLK GAS at offset 172
+    out[172] = 1;
+    out[173] = 16;
+    out[175] = 2;
+    out[176..184].copy_from_slice(&0xB004u64.to_le_bytes());
     // X_PM_TMR_BLK Generic Address Structure (GAS) at offset 208 (System I/O, 32-bit width)
     out[208] = 1; // AddressSpaceID = System I/O
     out[209] = 32; // RegisterBitWidth
