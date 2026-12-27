@@ -201,7 +201,16 @@ fn run_exit_loop(
                     )));
                 }
             }
-            WHV_RUN_VP_EXIT_REASON_X64_HLT | WHV_RUN_VP_EXIT_REASON_CANCELED => break,
+            WHV_RUN_VP_EXIT_REASON_X64_HLT => break,
+            WHV_RUN_VP_EXIT_REASON_CANCELED => {
+                if stream_stdout {
+                    eprintln!(
+                        "\n[WHPX canceled at rip={:#x} after {exits} exits]",
+                        exit.rip()
+                    );
+                }
+                break;
+            }
             other => {
                 let (gpa, gva) = exit.memory_access_addrs();
                 return Err(VmmError::Io(format!(
@@ -284,7 +293,7 @@ pub fn boot_loaded_kernel(
         .map_err(|e| VmmError::Io(e.to_string()))?;
     init_long_mode_regs(&part, kernel_addr + 0x200)?;
 
-    // Background watchdog cancel so run_vp never hangs waiting on an unscheduled interrupt.
+    // Watchdog cancel so run_vp always returns cleanly if the guest parks waiting for an IRQ.
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let part_bg = Arc::clone(&part);
