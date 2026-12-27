@@ -1,26 +1,225 @@
-# Zubero — Multi-Process Android VMM in Rust
+# Zubero
 
-**Zubero** is an open-source, efficiency-first, multi-process Android Virtual Machine Monitor (VMM) written in Rust. See [project-zubero-blueprint-v2.md](project-zubero-blueprint-v2.md) for the full architecture blueprint.
+**An efficiency-first, multi-process Android Virtual Machine Monitor (VMM) written in Rust.**
+
+[![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](Cargo.toml)
+[![Rust: 2021 Edition](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](Cargo.toml)
+[![CI](https://img.shields.io/badge/CI-ubuntu--latest%20%7C%20windows--latest-brightgreen.svg)](.github/workflows/ci.yml)
+
+Zubero splits VM execution, GPU/compositor rendering, guest lifecycle coordination, and desktop UI into isolated processes connected by a versioned binary IPC protocol (`ZUBR`). Its core workspace builds with zero external crate dependencies on Linux, Windows, and macOS.
+
+For full design rationale and long-term goals, see [project-zubero-blueprint-v2.md](project-zubero-blueprint-v2.md).
+
+---
+
+## Current Status
+
+| Milestone | Status | Notes |
+| :--- | :--- | :--- |
+| 11-crate Rust workspace & CI | Done | `fmt`, `clippy -D warnings`, tests, and release builds pass on Windows & Linux |
+| Windows WHPX live execution | Done | Real 64-bit long-mode payload execution, zero-copy `GuestRegion` GPA mapping, xAPIC, IOAPIC (GSI 0–23), i8254 PIT, ACPI PM timer |
+| Android 15 kernel boot on WHPX | Partial | Boots `Linux 6.6.50-android15` (`kernel-ranchu`) through ACPI, SELinux, drivers, and `initmem` free to Ring 3 `/init` in ~0.44 s; debugging `init[1]` `RDI` upper-32-bit truncation at `0x36ef0b` |
+| VirtIO 1.2 MMIO & block/console/input | Done | `VIRTIO_F_VERSION_1`, persistent `SplitVirtqueue`, scatter-gather file-backed `virtio-blk` (with CoW overlay & `RO`), `virtio-console`, `virtio-input` + IOAPIC IRQ injection |
+| Multi-process `ZUBR` IPC & snapshots | Done | Continuous `zubero-vmm` + `zubero-gpu-worker` daemons, `zubero-cli control`, dirty-page `ZBSN` snapshot save/restore |
+| Desktop window (`zubero-ui`) | Partial | Headless client + optional zero-dep Win32 GDI window (`--features gui` on Windows) with input forwarding |
+| Native 3D GPU (`rutabaga_gfx` / `virglrenderer`) | Planned | `Software2d` scanout & IPC protocol are implemented; native Venus/Lavapipe linking is not yet wired |
+| Full Android launcher (`sys.boot_completed=1`) | Planned | Target milestone once userspace boot & `virtio-vsock` ADB transport are complete |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["zubero-ui / zubero-cli"] -- "ZUBR IPC (TCP)" --> VMM["zubero-vmm"]
+    UI -- "ZUBR IPC (TCP)" --> GPU["zubero-gpu-worker"]
+    VMM -- "spawn / ping / shutdown" --> GPU
+    VMM -- "WHPX / KVM / HVF" --> Guest["Android Guest VM"]
+    VMM -. "VirtIO MMIO (blk, console, input, vsock)" .-> Guest
+    Guest --> GuestD["zubero-guestd (vsock:5566)"]
+```
+
+- **Minimal dependencies:** Every crate uses only the Rust standard library and workspace siblings (dynamic loading of `WinHvPlatform.dll` on Windows; direct ioctl bindings for `/dev/kvm` on Linux).
+- **Fault isolation:** GPU rendering runs in `zubero-gpu-worker` with OS-aware sandbox policy descriptors (`seccomp-bpf`/`landlock`, Windows AppContainer/Job Objects, macOS Seatbelt).
+- **Dirty-page snapshots:** `zubero-mem` tracks guest page writes with a lock-free atomic bitmap to export/restore compact `ZBSN` snapshots.
+
+---
 
 ## Workspace Layout
 
-- `crates/zubero-mem` — Guest physical memory regions, bounds-checked access, and atomic dirty-page bitmap tracking.
-- `crates/zubero-arch` — `x86_64` (E820, Linux `boot_params`, ACPI RSDP/XSDT/FADT/MADT) and `aarch64` (FDT/DTB encoder, GICv3 state machine, PL011 UART).
-- `crates/zubero-hv` — Architecture-aware hypervisor traits + `hv-kvm` (Linux probe), `hv-whpx` (Windows `WinHvPlatform.dll` probe), `hv-hvf` (macOS contract), and deterministic `software` backend for CI/tests.
-- `crates/zubero-virtio` — Split virtqueue engine, VirtIO MMIO transport, and pure-Rust devices (`blk` with CoW overlay, `console`, `vsock`, `input`, `balloon`, `net`, `snd`).
-- `crates/zubero-gpu-proto` — Versioned, length-prefixed binary IPC protocol for `vmm <-> gpu-worker <-> ui/cli` and cross-platform zero-copy display handle descriptors.
-- `crates/zubero-gpu-worker` — Sandboxed 2D/3D worker (`seccomp-bpf`/`landlock`, AppContainer/Job Objects, Seatbelt descriptors), software 2D scanout framebuffer, and backend selector (`Venus`, `Lavapipe`, optional `gfxstream`).
-- `crates/zubero-android` — `boot.img` (v0–v4) & `vendor_boot.img` (v3–v4) parsers, `bootconfig` builder, sparse image (`simg`) reader/unsparser, and ADB-over-`vsock` framing.
-- `crates/zubero-guestd` — Minimal guest-side daemon speaking control/suspend commands over `vsock`.
-- `crates/zubero-vmm` — Core VMM orchestrator, VM lifecycle, control IPC server, and snapshot dirty-page format.
-- `crates/zubero-cli` — Headless CLI (`info`, `inspect-boot`, `unsparse`, `boot`, `control`, `version`).
-- `crates/zubero-ui` — Desktop/HUD shell state (`FrameStats`, `SensorState`, `KeymapConfig`) and IPC client bridge (optional native GUI feature ready for `winit` + `wgpu` + `egui`).
-- `aosp/device/zubero/virt` — AOSP Cuttlefish/VirtIO device tree scaffold, `init.zubero.rc`, SELinux policy, and image fetch scripts.
+| Crate / Path | Responsibility |
+| :--- | :--- |
+| [`crates/zubero-mem`](crates/zubero-mem) | 4 KiB page-aligned `GuestRegion`, non-overlapping `GuestMemoryMap`, bounds-checked LE access, and atomic `DirtyBitmap` tracking |
+| [`crates/zubero-arch`](crates/zubero-arch) | `x86_64` (E820, Linux `boot_params`, GDT/4-level identity page tables, ACPI RSDP/XSDT/DSDT/FADT/MADT) and `aarch64` (FDT/DTB encoder, GICv3, PL011 UART) |
+| [`crates/zubero-hv`](crates/zubero-hv) | `X86Vcpu` / `Arm64Vcpu` traits, live Windows WHPX backend (`WinHvPlatform.dll`), Linux `/dev/kvm` ioctl backend, macOS HVF contract, and deterministic `software` backend |
+| [`crates/zubero-virtio`](crates/zubero-virtio) | VirtIO 1.2 MMIO transport, `MmioBus`, persistent `SplitVirtqueue`, and devices (`blk` with file/CoW backing & `RO`, `console`, `vsock`, `input`, `balloon`, `net`, `snd`) |
+| [`crates/zubero-android`](crates/zubero-android) | `boot.img` (v0–v4) & `vendor_boot.img` (v3–v4) parsers, `bzImage` parser, `bootconfig` builder, streaming `simg` unsparser (`unsparse_to_file`), and 24-byte ADB-over-`vsock` framing |
+| [`crates/zubero-gpu-proto`](crates/zubero-gpu-proto) | Versioned `ZUBR` binary framing for `ControlRequest`/`ControlResponse`, `GpuCommand`/`GpuResponse`, and display handle descriptors |
+| [`crates/zubero-gpu-worker`](crates/zubero-gpu-worker) | Sandboxed GPU worker TCP server, `Software2d` RGBA8 scanout framebuffer, backend selector (`Venus`, `Lavapipe`, optional `gfxstream`) |
+| [`crates/zubero-guestd`](crates/zubero-guestd) | Minimal guest daemon coordinating display blank, quiesced suspend/resume, and shutdown over `vsock` port `5566` |
+| [`crates/zubero-vmm`](crates/zubero-vmm) | Core VMM orchestrator, kernel/`boot.img` loader, WHPX run loop (`COM1`, `i8254 PIT`, `IOAPIC`, ACPI PM timer, watchdog cancel), control IPC server, and `ZBSN` snapshots |
+| [`crates/zubero-cli`](crates/zubero-cli) | Headless CLI controller (`info`, `version`, `inspect-boot`, `unsparse`, `boot`, `whpx-smoke`, `control`) |
+| [`crates/zubero-ui`](crates/zubero-ui) | Headless UI state (`FrameStats`, `SensorState`, `KeymapConfig`), `ZUBR` IPC client, and optional Win32 GDI window (`--features gui`) |
+| [`aosp/device/zubero/virt`](aosp/device/zubero/virt) | AOSP device tree scaffold (`BoardConfig.mk`, `device.mk`, `init.zubero.rc`, SELinux policy, image fetch scripts) |
 
-## Quick Start
+---
+
+## Platform Support
+
+| Host OS | Hypervisor Backend | Display Handle Descriptor | Status |
+| :--- | :--- | :--- | :--- |
+| **Windows** (`x86_64`) | WHPX (`WinHvPlatform.dll`) | `DxgiShared` | Primary dev host; real 64-bit long-mode & Android 15 kernel boot verified |
+| **Linux** (`x86_64`) | KVM (`/dev/kvm`, API v12) | `DmaBuf` | Builds & passes all unit tests; hardware execution requires `/dev/kvm` |
+| **macOS** | HVF (trait/probe contract) | Metal / MoltenVK | Contract scaffolded; not yet executed on hardware |
+| **Any (CI / headless)** | `software` fallback | `Software2d` | Deterministic fallback when no hypervisor device is present |
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- **Rust** stable toolchain (with `rustfmt` and `clippy`)
+- **Windows only (for `--run-whpx` / `whpx-smoke`):** Windows Hypervisor Platform enabled in Windows Features
+- **Linux only (for hardware acceleration):** `/dev/kvm` read/write access
+
+### Build & Test
 
 ```bash
 cargo test --workspace
-cargo run -p zubero-cli -- info
-cargo run -p zubero-cli -- boot --memory-mb 512 --dry-run
+cargo build --workspace --release --bins
 ```
+
+### Inspect Host Capabilities
+
+```bash
+cargo run --release -p zubero-cli -- info
+cargo run --release -p zubero-cli -- version
+```
+
+### Run the WHPX 64-Bit Long-Mode Smoke Test (Windows)
+
+```bash
+cargo run --release -p zubero-cli -- whpx-smoke
+# Expected: whpx-smoke (64-bit long mode): serial="HdrS"
+```
+
+### Inspect & Prepare Android Images
+
+```bash
+# Inspect boot.img or vendor_boot.img headers
+cargo run --release -p zubero-cli -- inspect-boot path/to/boot.img
+
+# Stream-convert a sparse Android image (.simg) to a raw disk image
+cargo run --release -p zubero-cli -- unsparse system.img system.raw
+```
+
+### Boot an Android Kernel (Dry-Run or Live WHPX)
+
+```bash
+# Validate memory layout, disk attachment, and kernel loading on any OS
+cargo run --release -p zubero-cli -- boot \
+  --arch x86_64 \
+  --memory-mb 512 \
+  --vcpus 1 \
+  --dry-run
+
+# Boot an x86_64 kernel + ramdisk + read-only block devices on Windows WHPX
+cargo run --release -p zubero-cli -- boot \
+  --arch x86_64 \
+  --memory-mb 512 \
+  --kernel path/to/kernel-ranchu \
+  --initrd path/to/ramdisk.img \
+  --disk path/to/system.raw \
+  --disk path/to/vendor.raw \
+  --bootconfig \
+  --cmdline "console=ttyS0 earlycon=uart,io,0x3f8,115200 clocksource=acpi_pm androidboot.hardware=ranchu" \
+  --run-whpx \
+  --run-seconds 15
+```
+
+> **Note:** Android 15 (`kernel-ranchu`) currently boots into Ring 3 `/init` on WHPX and then hits a known `RDI` upper-32-bit truncation segfault at `0x36ef0b` that is under active investigation.
+
+---
+
+## Multi-Process Mode & IPC Control
+
+Start `zubero-vmm` together with a managed `zubero-gpu-worker` subprocess:
+
+```bash
+# Terminal 1: Start VMM control server and spawn GPU worker
+cargo run --release -p zubero-vmm -- \
+  --control 127.0.0.1:17600 \
+  --spawn-gpu-worker ./target/release/zubero-gpu-worker \
+  --gpu-listen 127.0.0.1:17700
+
+# Terminal 2: Query status, take/restore a ZBSN snapshot, or stop the VM
+cargo run --release -p zubero-cli -- control 127.0.0.1:17600 ping
+cargo run --release -p zubero-cli -- control 127.0.0.1:17600 status
+cargo run --release -p zubero-cli -- control 127.0.0.1:17600 snapshot vm.zbsn
+cargo run --release -p zubero-cli -- control 127.0.0.1:17600 restore vm.zbsn
+cargo run --release -p zubero-cli -- control 127.0.0.1:17600 stop
+```
+
+Attach the UI shell (or open the native Win32 window on Windows):
+
+```bash
+# Headless attachment
+cargo run --release -p zubero-ui -- \
+  --control 127.0.0.1:17600 \
+  --gpu 127.0.0.1:17700
+
+# Windows native GDI window with keyboard & mouse forwarding
+cargo run --release -p zubero-ui --features gui -- \
+  --control 127.0.0.1:17600 \
+  --gpu 127.0.0.1:17700 \
+  --window
+```
+
+Run the standalone GPU worker or guest daemon:
+
+```bash
+cargo run --release -p zubero-gpu-worker -- --listen 127.0.0.1:17700
+cargo run --release -p zubero-guestd -- --listen 127.0.0.1:5566
+```
+
+---
+
+## Development & CI
+
+Every pull request and push to `main` runs the following checks on both `ubuntu-latest` and `windows-latest` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace --release --bins
+cargo run --release -p zubero-cli -- info
+```
+
+On Windows, also check the optional GUI feature:
+
+```bash
+cargo clippy -p zubero-ui --features gui --all-targets -- -D warnings
+```
+
+---
+
+## Roadmap
+
+- Resolve the Android 15 `init[1]` Ring 3 `RDI` truncation on Windows WHPX.
+- Complete full Android boot to `sys.boot_completed=1` with `adb shell` over `virtio-vsock`.
+- Wire `rutabaga_gfx` + `virglrenderer` (`Venus` / `Lavapipe`) into `zubero-gpu-worker`.
+- Expand `zubero-ui` with cross-platform GPU-accelerated presentation and interactive HUD controls.
+- Exercise the `/dev/kvm` execution loop end-to-end on bare-metal or nested-virtualization Linux hardware.
+
+---
+
+## License
+
+Dual-licensed under either of:
+
+- **Apache License, Version 2.0**
+- **MIT License**
+
+at your option.
