@@ -46,10 +46,14 @@ pub const VIRTIO_BLK_T_IN: u32 = 0;
 pub const VIRTIO_BLK_T_OUT: u32 = 1;
 /// `VIRTIO_BLK_T_FLUSH`.
 pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
+/// `VIRTIO_BLK_T_GET_ID`.
+pub const VIRTIO_BLK_T_GET_ID: u32 = 8;
 /// `VIRTIO_BLK_S_OK`.
 pub const VIRTIO_BLK_S_OK: u8 = 0;
 /// `VIRTIO_BLK_S_IOERR`.
 pub const VIRTIO_BLK_S_IOERR: u8 = 1;
+/// `VIRTIO_BLK_S_UNSUPP`.
+pub const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 /// `VIRTIO_BLK_F_RO` feature bit (read-only block device).
 pub const VIRTIO_BLK_F_RO: u64 = 1 << 5;
@@ -168,18 +172,22 @@ impl CowBlockDevice {
             let mut written: u32 = 0;
             let status_byte = match req_type {
                 VIRTIO_BLK_T_IN if chain.descriptors.len() >= 3 => {
-                    let data_desc = chain.descriptors[1];
                     let mut sec_idx = sector;
                     let mut ok = true;
-                    let mut offset = 0usize;
-                    while offset + SECTOR_SIZE <= data_desc.len as usize {
-                        if let Some(sec) = self.read_sector(sec_idx) {
-                            mem.write_bytes(data_desc.addr + offset as u64, &sec)?;
-                            written += SECTOR_SIZE as u32;
-                            offset += SECTOR_SIZE;
-                            sec_idx += 1;
-                        } else {
-                            ok = false;
+                    for data_desc in &chain.descriptors[1..chain.descriptors.len() - 1] {
+                        let mut offset = 0usize;
+                        while offset + SECTOR_SIZE <= data_desc.len as usize {
+                            if let Some(sec) = self.read_sector(sec_idx) {
+                                mem.write_bytes(data_desc.addr + offset as u64, &sec)?;
+                                written += SECTOR_SIZE as u32;
+                                offset += SECTOR_SIZE;
+                                sec_idx += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
                             break;
                         }
                     }
@@ -190,19 +198,23 @@ impl CowBlockDevice {
                     }
                 }
                 VIRTIO_BLK_T_OUT if chain.descriptors.len() >= 3 => {
-                    let data_desc = chain.descriptors[1];
                     let mut sec_idx = sector;
                     let mut ok = true;
-                    let mut offset = 0usize;
-                    while offset + SECTOR_SIZE <= data_desc.len as usize {
-                        let mut sec = [0u8; SECTOR_SIZE];
-                        mem.read_bytes(data_desc.addr + offset as u64, &mut sec)?;
-                        if !self.write_sector(sec_idx, sec) {
-                            ok = false;
+                    for data_desc in &chain.descriptors[1..chain.descriptors.len() - 1] {
+                        let mut offset = 0usize;
+                        while offset + SECTOR_SIZE <= data_desc.len as usize {
+                            let mut sec = [0u8; SECTOR_SIZE];
+                            mem.read_bytes(data_desc.addr + offset as u64, &mut sec)?;
+                            if !self.write_sector(sec_idx, sec) {
+                                ok = false;
+                                break;
+                            }
+                            offset += SECTOR_SIZE;
+                            sec_idx += 1;
+                        }
+                        if !ok {
                             break;
                         }
-                        offset += SECTOR_SIZE;
-                        sec_idx += 1;
                     }
                     if ok {
                         VIRTIO_BLK_S_OK
@@ -214,6 +226,7 @@ impl CowBlockDevice {
                     self.flush();
                     VIRTIO_BLK_S_OK
                 }
+                VIRTIO_BLK_T_GET_ID => VIRTIO_BLK_S_UNSUPP,
                 _ => VIRTIO_BLK_S_IOERR,
             };
             mem.write_bytes(status_desc.addr, &[status_byte])?;

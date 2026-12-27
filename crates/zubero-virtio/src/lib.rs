@@ -20,6 +20,8 @@ pub mod device_id {
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
 /// VirtIO MMIO version 2 (modern VirtIO 1.x).
 pub const VIRTIO_MMIO_VERSION: u32 = 2;
+/// `VIRTIO_F_VERSION_1` (bit 32) — required by Linux on all VirtIO 1.x devices.
+pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 /// Default Zubero PCI/MMIO vendor ID.
 pub const ZUBERO_VENDOR_ID: u32 = 0x5A55_4245; // "ZUBE"
 /// Maximum descriptors per VirtIO MMIO queue.
@@ -134,7 +136,24 @@ impl VirtioMmioTransport {
             0x44 => self.queue_ready = val != 0,
             0x50 => self.last_notify = Some(val),
             0x64 => self.interrupt_status &= !val,
-            0x70 => self.status = val,
+            0x70 => {
+                if val == 0 {
+                    // VirtIO MMIO device reset (vm_reset()).
+                    self.status = 0;
+                    self.driver_features = 0;
+                    self.device_features_sel = 0;
+                    self.driver_features_sel = 0;
+                    self.queue_sel = 0;
+                    self.queue_ready = false;
+                    self.queue_desc = 0;
+                    self.queue_avail = 0;
+                    self.queue_used = 0;
+                    self.last_notify = None;
+                    self.interrupt_status = 0;
+                } else {
+                    self.status = val;
+                }
+            }
             0x80 => self.queue_desc = (self.queue_desc & 0xFFFF_FFFF_0000_0000) | val as u64,
             0x84 => {
                 self.queue_desc = (self.queue_desc & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32)

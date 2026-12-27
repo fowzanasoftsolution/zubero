@@ -145,35 +145,33 @@ impl VmInstance {
         }
 
         let mut mmio_bus = MmioBus::new();
-        mmio_bus.register(
-            0xD000_0000,
-            0x200,
-            5,
-            VirtioMmioTransport::new(device_id::BLOCK, 0),
-        );
+        let mut primary_blk =
+            VirtioMmioTransport::new(device_id::BLOCK, zubero_virtio::VIRTIO_F_VERSION_1);
+        primary_blk.set_blk_capacity((config.disk_bytes / SECTOR_SIZE) as u64);
+        mmio_bus.register(0xD000_0000, 0x200, 5, primary_blk);
         mmio_bus.register(
             0xD000_0200,
             0x200,
             6,
-            VirtioMmioTransport::new(device_id::CONSOLE, 0),
+            VirtioMmioTransport::new(device_id::CONSOLE, zubero_virtio::VIRTIO_F_VERSION_1),
         );
         mmio_bus.register(
             0xD000_0400,
             0x200,
             7,
-            VirtioMmioTransport::new(device_id::VSOCK, 0),
+            VirtioMmioTransport::new(device_id::VSOCK, zubero_virtio::VIRTIO_F_VERSION_1),
         );
         mmio_bus.register(
             0xD000_0600,
             0x200,
             8,
-            VirtioMmioTransport::new(device_id::INPUT, 0),
+            VirtioMmioTransport::new(device_id::INPUT, zubero_virtio::VIRTIO_F_VERSION_1),
         );
         mmio_bus.register(
             0xD000_0800,
             0x200,
             9,
-            VirtioMmioTransport::new(device_id::BALLOON, 0),
+            VirtioMmioTransport::new(device_id::BALLOON, zubero_virtio::VIRTIO_F_VERSION_1),
         );
 
         let probe = probe_host();
@@ -283,11 +281,12 @@ impl VmInstance {
         let idx = self.extra_blocks.len() as u64;
         let base = 0xD000_1000 + idx * 0x200;
         let irq = 10 + idx as u32;
-        let features = if dev.read_only {
-            zubero_virtio::devices::VIRTIO_BLK_F_RO
-        } else {
-            0
-        };
+        let features = zubero_virtio::VIRTIO_F_VERSION_1
+            | if dev.read_only {
+                zubero_virtio::devices::VIRTIO_BLK_F_RO
+            } else {
+                0
+            };
         let mut transport = VirtioMmioTransport::new(device_id::BLOCK, features);
         transport.set_blk_capacity(dev.num_sectors());
         self.mmio_bus.register(base, 0x200, irq, transport);

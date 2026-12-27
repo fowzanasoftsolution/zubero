@@ -63,15 +63,17 @@ fn init_long_mode_regs(part: &WhpxPartition, entry_rip: u64) -> Result<(), VmmEr
     .map_err(|e| VmmError::Io(e.to_string()))
 }
 
-/// Decode and emulate simple 32-bit `MOV [mem], r32` (0x89) and `MOV r32, [mem]` (0x8B)
-/// instructions targeting the I/O APIC MMIO window (`0xFEC0_0000..0xFEC0_1000`).
-fn try_emulate_ioapic(
+/// Decode and emulate 32-bit `MOV [mem], r32` (0x89) and `MOV r32, [mem]` (0x8B)
+/// targeting the I/O APIC (`0xFEC0_0000..0xFEC0_1000`) or VirtIO MMIO bus (`0xD000_0000..0xD000_2000`).
+fn try_emulate_mmio(
     part: &WhpxPartition,
     vm: &mut VmInstance,
     exit: &zubero_hv::whpx::WhvRunVpExitContext,
     gpa: u64,
 ) -> Result<bool, VmmError> {
-    if !(IOAPIC_BASE..IOAPIC_END).contains(&gpa) {
+    let is_ioapic = (IOAPIC_BASE..IOAPIC_END).contains(&gpa);
+    let is_virtio = (0xD000_0000..0xD000_2000).contains(&gpa);
+    if !is_ioapic && !is_virtio {
         return Ok(false);
     }
     let bytes = exit.memory_access_instr();
@@ -124,7 +126,11 @@ fn try_emulate_ioapic(
                 .get_registers(0, &[reg_name])
                 .map_err(|e| VmmError::Io(e.to_string()))?;
             let val = u64::from_le_bytes(vals[0].raw[0..8].try_into().unwrap()) as u32;
-            vm.ioapic.write(gpa, val);
+            if is_ioapic {
+                vm.ioapic.write(gpa, val);
+            } else if vm.mmio_bus.write(gpa, val) {
+                let _ = vm.dispatch_mmio_notify(gpa)?;
+            }
             part.set_registers(
                 0,
                 &[WHV_X64_REGISTER_RIP],
@@ -134,7 +140,11 @@ fn try_emulate_ioapic(
             Ok(true)
         }
         0x8B => {
-            let val = vm.ioapic.read(gpa) as u64;
+            let val = if is_ioapic {
+                vm.ioapic.read(gpa) as u64
+            } else {
+                vm.mmio_bus.read(gpa).unwrap_or(0) as u64
+            };
             part.set_registers(
                 0,
                 &[reg_name, WHV_X64_REGISTER_RIP],
@@ -215,7 +225,7 @@ fn run_exit_loop(
             }
             WHV_RUN_VP_EXIT_REASON_MEMORY_ACCESS => {
                 let (gpa, gva) = exit.memory_access_addrs();
-                if !try_emulate_ioapic(part, vm, &exit, gpa)? {
+                if !try_emulate_mmio(part, vm, &exit, gpa)? {
                     return Err(VmmError::Io(format!(
                         "WHPX unhandled MMIO after {exits} exits at rip={:#x} gpa={gpa:#x} gva={gva:#x} bytes={:02x?}",
                         exit.rip(),
