@@ -150,6 +150,8 @@ pub enum BackingKind {
 pub struct GuestRegion {
     guest_base: u64,
     data: RwLock<Vec<u8>>,
+    data_offset: usize,
+    usable_len: usize,
     dirty: DirtyBitmap,
     backing: BackingKind,
     track_dirty: bool,
@@ -168,7 +170,8 @@ impl fmt::Debug for GuestRegion {
 }
 
 impl GuestRegion {
-    /// Allocate a zeroed guest memory region starting at `guest_base`.
+    /// Allocate a zeroed, 4 KiB host-page-aligned guest memory region starting at `guest_base`.
+    /// The backing buffer never reallocates, so `host_ptr()` stays stable for hypervisor mapping.
     pub fn new(guest_base: u64, len: usize, track_dirty: bool) -> Result<Self, MemError> {
         if len == 0
             || !(guest_base as usize).is_multiple_of(PAGE_SIZE)
@@ -180,13 +183,30 @@ impl GuestRegion {
             });
         }
         let num_pages = len / PAGE_SIZE;
+        let buf = vec![0u8; len + PAGE_SIZE];
+        let data_offset = (PAGE_SIZE - (buf.as_ptr() as usize % PAGE_SIZE)) % PAGE_SIZE;
         Ok(Self {
             guest_base,
-            data: RwLock::new(vec![0u8; len]),
+            data: RwLock::new(buf),
+            data_offset,
+            usable_len: len,
             dirty: DirtyBitmap::new(num_pages),
             backing: BackingKind::Anonymous,
             track_dirty,
         })
+    }
+
+    /// Return a 4 KiB-aligned raw pointer to the start of this region's guest RAM.
+    ///
+    /// # Safety
+    /// Caller must ensure the returned pointer does not outlive this `GuestRegion` and
+    /// respect concurrent access rules with the hypervisor.
+    pub unsafe fn host_ptr(&self) -> Result<*mut u8, MemError> {
+        let mut guard = self
+            .data
+            .write()
+            .map_err(|_| MemError::Backing("lock poisoned".into()))?;
+        Ok(unsafe { guard.as_mut_ptr().add(self.data_offset) })
     }
 
     /// Guest physical start address.
@@ -201,7 +221,7 @@ impl GuestRegion {
 
     /// Length of this region in bytes.
     pub fn len(&self) -> usize {
-        self.data.read().map(|d| d.len()).unwrap_or(0)
+        self.usable_len
     }
 
     /// Returns true if region has zero length.
@@ -231,7 +251,7 @@ impl GuestRegion {
                 len: dst.len(),
             });
         }
-        let off = (addr - self.guest_base) as usize;
+        let off = self.data_offset + (addr - self.guest_base) as usize;
         let guard = self
             .data
             .read()
@@ -248,14 +268,15 @@ impl GuestRegion {
                 len: src.len(),
             });
         }
-        let off = (addr - self.guest_base) as usize;
+        let rel = (addr - self.guest_base) as usize;
+        let off = self.data_offset + rel;
         let mut guard = self
             .data
             .write()
             .map_err(|_| MemError::Backing("lock poisoned".into()))?;
         guard[off..off + src.len()].copy_from_slice(src);
         if self.track_dirty {
-            self.dirty.mark_range_dirty(off, src.len());
+            self.dirty.mark_range_dirty(rel, src.len());
         }
         Ok(())
     }

@@ -314,8 +314,8 @@ pub fn run_long_mode_payload(
     Ok(output)
 }
 
-/// Boot a loaded Linux/Android x86_64 kernel from `vm.mem` on live Windows WHPX silicon,
-/// entering `startup_64` at `kernel_addr + 0x200` and streaming COM1 output to stdout.
+/// Boot a loaded Linux/Android x86_64 kernel directly from `vm.mem` on live Windows WHPX silicon
+/// (zero-copy mapping shared with VirtIO DMA), entering `startup_64` at `kernel_addr + 0x200`.
 pub fn boot_loaded_kernel(
     vm: &mut VmInstance,
     kernel_addr: u64,
@@ -325,20 +325,18 @@ pub fn boot_loaded_kernel(
     if !matches!(is_hypervisor_present(), Ok(true)) {
         return Err(VmmError::Io("WHPX hypervisor not enabled on host".into()));
     }
-    let mut backing = vec![0u8; ram_bytes + PAGE_SIZE];
-    let start = (PAGE_SIZE - (backing.as_ptr() as usize % PAGE_SIZE)) % PAGE_SIZE;
-    let guest = &mut backing[start..start + ram_bytes];
-    vm.mem.read_bytes(0, guest)?;
+    let region = vm.mem.find_region(0, ram_bytes)?;
+    let host_ptr = unsafe { region.host_ptr()? };
 
     let part =
         Arc::new(WhpxPartition::with_options(1, true).map_err(|e| VmmError::Io(e.to_string()))?);
     let low_len = ram_bytes.min(x86_64::layout::PCI_MMIO_START as usize);
-    part.map_guest_ram(guest.as_ptr(), 0, low_len as u64)
+    part.map_guest_ram(host_ptr, 0, low_len as u64)
         .map_err(|e| VmmError::Io(e.to_string()))?;
     if ram_bytes > low_len {
         let high_len = ram_bytes - low_len;
         part.map_guest_ram(
-            unsafe { guest.as_ptr().add(low_len) },
+            unsafe { host_ptr.add(low_len) },
             x86_64::layout::HIGH_RAM_START,
             high_len as u64,
         )
