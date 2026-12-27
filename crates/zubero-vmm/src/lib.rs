@@ -295,25 +295,46 @@ impl VmInstance {
         (base, irq, arg)
     }
 
-    /// Dispatch any pending VirtIO `QueueNotify` on the slot covering `addr`.
-    pub fn dispatch_mmio_notify(&mut self, addr: u64) -> Result<usize, VmmError> {
+    /// Dispatch any pending VirtIO `QueueNotify` on the slot covering `addr`,
+    /// reusing the slot's persistent `SplitVirtqueue` state across requests.
+    /// Returns `(completed_count, irq_pin_to_assert)`.
+    pub fn dispatch_mmio_notify(&mut self, addr: u64) -> Result<(usize, Option<u32>), VmmError> {
         let Some(slot) = self.mmio_bus.find_slot_mut(addr) else {
-            return Ok(0);
+            return Ok((0, None));
         };
+        if slot.transport.status == 0 {
+            slot.active_queue = None;
+            return Ok((0, None));
+        }
         if slot.transport.take_notify().is_none() || !slot.transport.queue_ready {
-            return Ok(0);
+            return Ok((0, None));
         }
         let dev_id = slot.transport.device_id;
-        let qsize = (slot.transport.queue_num as u16).max(1);
-        if !qsize.is_power_of_two() {
-            return Ok(0);
-        }
-        let mut q = SplitVirtqueue::new(qsize).map_err(|e| VmmError::Io(e.to_string()))?;
-        q.desc_table = slot.transport.queue_desc;
-        q.avail_ring = slot.transport.queue_avail;
-        q.used_ring = slot.transport.queue_used;
-        q.ready = true;
+        let irq = slot.irq;
         let slot_base = slot.base;
+        let qsize = slot.transport.queue_num as u16;
+        if qsize == 0 || !qsize.is_power_of_two() {
+            return Ok((0, None));
+        }
+        let mut q = match slot.active_queue.take() {
+            Some(existing)
+                if existing.size == qsize
+                    && existing.desc_table == slot.transport.queue_desc
+                    && existing.avail_ring == slot.transport.queue_avail
+                    && existing.used_ring == slot.transport.queue_used =>
+            {
+                existing
+            }
+            _ => {
+                let mut fresh =
+                    SplitVirtqueue::new(qsize).map_err(|e| VmmError::Io(e.to_string()))?;
+                fresh.desc_table = slot.transport.queue_desc;
+                fresh.avail_ring = slot.transport.queue_avail;
+                fresh.used_ring = slot.transport.queue_used;
+                fresh.ready = true;
+                fresh
+            }
+        };
         let done = match dev_id {
             device_id::BLOCK => {
                 if let Some((_, dev)) = self.extra_blocks.iter_mut().find(|(b, _)| *b == slot_base)
@@ -332,12 +353,18 @@ impl VmInstance {
                 .map_err(|e| VmmError::Io(e.to_string()))?,
             _ => 0,
         };
-        if done > 0 {
-            if let Some(slot) = self.mmio_bus.find_slot_mut(addr) {
+        let raise_irq = if let Some(slot) = self.mmio_bus.find_slot_mut(addr) {
+            slot.active_queue = Some(q);
+            if done > 0 {
                 slot.transport.raise_used_irq();
+                Some(irq)
+            } else {
+                None
             }
-        }
-        Ok(done)
+        } else {
+            None
+        };
+        Ok((done, raise_irq))
     }
 
     /// Serve control IPC connections continuously until `ControlRequest::Stop` is received.
@@ -757,6 +784,10 @@ mod tests {
         let mut vcpu = zubero_hv::SoftwareX86Vcpu::new(
             0,
             vec![
+                VcpuExit::MmioWrite {
+                    addr: con_base + 0x70,
+                    data: 0x0Fu32.to_le_bytes().to_vec(),
+                },
                 VcpuExit::MmioWrite {
                     addr: con_base + 0x38,
                     data: 8u32.to_le_bytes().to_vec(),

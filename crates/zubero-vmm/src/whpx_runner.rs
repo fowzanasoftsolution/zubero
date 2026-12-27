@@ -129,7 +129,18 @@ fn try_emulate_mmio(
             if is_ioapic {
                 vm.ioapic.write(gpa, val);
             } else if vm.mmio_bus.write(gpa, val) {
-                let _ = vm.dispatch_mmio_notify(gpa)?;
+                let (_done, irq_opt) = vm.dispatch_mmio_notify(gpa)?;
+                if let Some(irq) = irq_opt {
+                    let redir_idx = (irq as usize) * 2;
+                    if redir_idx < vm.ioapic.redir.len() {
+                        let entry = vm.ioapic.redir[redir_idx];
+                        let masked = (entry & (1 << 16)) != 0;
+                        let vector = entry & 0xFF;
+                        if !masked && vector >= 0x20 {
+                            let _ = part.request_interrupt(0, vector);
+                        }
+                    }
+                }
             }
             part.set_registers(
                 0,

@@ -1,14 +1,16 @@
 //! Address-decoded MMIO bus routing guest `MmioRead` / `MmioWrite` exits to VirtIO devices.
 
+use crate::queue::SplitVirtqueue;
 use crate::VirtioMmioTransport;
 
-/// Single slot on the VirtIO MMIO bus.
+/// Single slot on the VirtIO MMIO bus with persistent virtqueue state.
 #[derive(Debug, Clone)]
 pub struct MmioSlot {
     pub base: u64,
     pub size: u64,
     pub irq: u32,
     pub transport: VirtioMmioTransport,
+    pub active_queue: Option<SplitVirtqueue>,
 }
 
 /// Bus mapping non-overlapping MMIO ranges to VirtIO transports.
@@ -29,6 +31,7 @@ impl MmioBus {
             size,
             irq,
             transport,
+            active_queue: None,
         });
     }
 
