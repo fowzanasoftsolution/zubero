@@ -127,7 +127,9 @@ impl VmInstance {
                     x86_64::layout::ACPI_MADT_ADDR,
                 ]);
                 mem.write_bytes(x86_64::layout::ACPI_XSDT_ADDR, &xsdt)?;
-                let fadt = x86_64::build_acpi_fadt();
+                let dsdt = x86_64::build_acpi_dsdt();
+                mem.write_bytes(x86_64::layout::ACPI_DSDT_ADDR, &dsdt)?;
+                let fadt = x86_64::build_acpi_fadt(x86_64::layout::ACPI_DSDT_ADDR);
                 mem.write_bytes(x86_64::layout::ACPI_FADT_ADDR, &fadt)?;
                 let madt = x86_64::build_acpi_madt(config.vcpus);
                 mem.write_bytes(x86_64::layout::ACPI_MADT_ADDR, &madt)?;

@@ -24,6 +24,8 @@ pub mod layout {
     pub const ACPI_FADT_ADDR: u64 = 0x000E_2000;
     /// Multiple APIC Description Table (MADT).
     pub const ACPI_MADT_ADDR: u64 = 0x000E_3000;
+    /// Differentiated System Description Table (DSDT).
+    pub const ACPI_DSDT_ADDR: u64 = 0x000E_4000;
     /// Global Descriptor Table (GDT) for 64-bit long-mode entry.
     pub const GDT_ADDR: u64 = 0x0000_0500;
     /// Page Map Level 4 (PML4) for identity-mapped long mode.
@@ -215,21 +217,37 @@ pub fn build_acpi_xsdt(tables: &[u64]) -> Vec<u8> {
     out
 }
 
-/// Build a minimal ACPI 5.0 `FADT` (`FACP`, 268 bytes) with hardware-reduced flag set.
-pub fn build_acpi_fadt() -> Vec<u8> {
+/// Build a minimal valid empty ACPI `DSDT` (36-byte header).
+pub fn build_acpi_dsdt() -> [u8; 36] {
+    let mut out = [0u8; 36];
+    out[0..4].copy_from_slice(b"DSDT");
+    out[4..8].copy_from_slice(&(36u32).to_le_bytes());
+    out[8] = 2; // Revision 2
+    out[10..16].copy_from_slice(b"ZUBERO");
+    out[16..24].copy_from_slice(b"ZUBEROVM");
+    out[9] = acpi_checksum(&out);
+    out
+}
+
+/// Build a minimal ACPI 5.0 `FADT` (`FACP`, 268 bytes) referencing `dsdt_addr` with HW_REDUCED_ACPI.
+pub fn build_acpi_fadt(dsdt_addr: u64) -> Vec<u8> {
     let mut out = vec![0u8; 268];
     out[0..4].copy_from_slice(b"FACP");
     out[4..8].copy_from_slice(&(268u32).to_le_bytes());
     out[8] = 5; // Revision 5
     out[10..16].copy_from_slice(b"ZUBERO");
     out[16..24].copy_from_slice(b"ZUBEROVM");
+    // Legacy 32-bit DSDT pointer at offset 40
+    out[40..44].copy_from_slice(&(dsdt_addr as u32).to_le_bytes());
     // Flags at offset 112: HW_REDUCED_ACPI (bit 20)
     out[112..116].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    // 64-bit X_DSDT pointer at offset 140
+    out[140..148].copy_from_slice(&dsdt_addr.to_le_bytes());
     out[9] = acpi_checksum(&out);
     out
 }
 
-/// Build a minimal ACPI `MADT` (`APIC`) describing Local APIC `0xFEE0_0000` and `num_cpus` CPUs.
+/// Build a minimal ACPI `MADT` (`APIC`) with Local APIC `0xFEE0_0000`, `num_cpus` CPUs, and IOAPIC `0xFEC0_0000`.
 pub fn build_acpi_madt(num_cpus: u32) -> Vec<u8> {
     let mut out = vec![0u8; 44];
     out[0..4].copy_from_slice(b"APIC");
@@ -250,6 +268,13 @@ pub fn build_acpi_madt(num_cpus: u32) -> Vec<u8> {
             1, 0, 0, 0, // Flags: Enabled
         ]);
     }
+    // I/O APIC entry (type 1, length 12) at 0xFEC0_0000, GSI base 0
+    let mut ioapic = [0u8; 12];
+    ioapic[0] = 1;
+    ioapic[1] = 12;
+    ioapic[4..8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
+    out.extend_from_slice(&ioapic);
+
     let len = out.len() as u32;
     out[4..8].copy_from_slice(&len.to_le_bytes());
     out[9] = acpi_checksum(&out);
@@ -295,6 +320,25 @@ mod tests {
         let xsdt = build_acpi_xsdt(&[layout::ACPI_FADT_ADDR, layout::ACPI_MADT_ADDR]);
         assert_eq!(acpi_checksum(&xsdt), 0);
         assert_eq!(&xsdt[0..4], b"XSDT");
+
+        let dsdt = build_acpi_dsdt();
+        assert_eq!(acpi_checksum(&dsdt), 0);
+        assert_eq!(&dsdt[0..4], b"DSDT");
+
+        let fadt = build_acpi_fadt(layout::ACPI_DSDT_ADDR);
+        assert_eq!(acpi_checksum(&fadt), 0);
+        assert_eq!(
+            u32::from_le_bytes(fadt[40..44].try_into().unwrap()),
+            layout::ACPI_DSDT_ADDR as u32
+        );
+        assert_eq!(
+            u64::from_le_bytes(fadt[140..148].try_into().unwrap()),
+            layout::ACPI_DSDT_ADDR
+        );
+
+        let madt = build_acpi_madt(2);
+        assert_eq!(acpi_checksum(&madt), 0);
+        assert_eq!(&madt[0..4], b"APIC");
     }
 
     #[test]

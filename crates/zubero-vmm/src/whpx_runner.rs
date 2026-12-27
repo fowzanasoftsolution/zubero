@@ -200,7 +200,7 @@ pub fn boot_loaded_kernel(
         .map_err(|e| VmmError::Io(e.to_string()))?;
     init_long_mode_regs(&part, kernel_addr + 0x200)?;
 
-    // Background 100 Hz timer IRQ (vector 0x20) + 12s watchdog cancel so run_vp never hangs.
+    // Background watchdog cancel + gentle Local APIC timer ticks after boot grace window.
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let part_bg = Arc::clone(&part);
@@ -211,7 +211,9 @@ pub fn boot_loaded_kernel(
                 let _ = part_bg.cancel_vp(0);
                 break;
             }
-            let _ = part_bg.request_interrupt(0, 0x20);
+            if start.elapsed() >= std::time::Duration::from_secs(2) {
+                let _ = part_bg.request_interrupt(0, 0xEC);
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     });
