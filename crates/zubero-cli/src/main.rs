@@ -158,6 +158,8 @@ fn main() {
                 }
                 i += 1;
             }
+            #[cfg(not(target_os = "windows"))]
+            let _ = run_seconds;
             let ram_bytes = cfg.memory_mb * 1024 * 1024;
             let mut cmdline = cfg.cmdline.clone();
             let mut vm = VmInstance::new(cfg).unwrap_or_else(|e| {
