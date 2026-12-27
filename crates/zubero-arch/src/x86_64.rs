@@ -215,6 +215,47 @@ pub fn build_acpi_xsdt(tables: &[u64]) -> Vec<u8> {
     out
 }
 
+/// Build a minimal ACPI 5.0 `FADT` (`FACP`, 268 bytes) with hardware-reduced flag set.
+pub fn build_acpi_fadt() -> Vec<u8> {
+    let mut out = vec![0u8; 268];
+    out[0..4].copy_from_slice(b"FACP");
+    out[4..8].copy_from_slice(&(268u32).to_le_bytes());
+    out[8] = 5; // Revision 5
+    out[10..16].copy_from_slice(b"ZUBERO");
+    out[16..24].copy_from_slice(b"ZUBEROVM");
+    // Flags at offset 112: HW_REDUCED_ACPI (bit 20)
+    out[112..116].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    out[9] = acpi_checksum(&out);
+    out
+}
+
+/// Build a minimal ACPI `MADT` (`APIC`) describing Local APIC `0xFEE0_0000` and `num_cpus` CPUs.
+pub fn build_acpi_madt(num_cpus: u32) -> Vec<u8> {
+    let mut out = vec![0u8; 44];
+    out[0..4].copy_from_slice(b"APIC");
+    out[8] = 3; // Revision 3
+    out[10..16].copy_from_slice(b"ZUBERO");
+    out[16..24].copy_from_slice(b"ZUBEROVM");
+    // Local Interrupt Controller Address at offset 36
+    out[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+    // Flags at offset 40: PCAT_COMPAT (1)
+    out[40..44].copy_from_slice(&1u32.to_le_bytes());
+    // Processor Local APIC entries (type 0, length 8)
+    for cpu in 0..num_cpus.max(1) {
+        out.extend_from_slice(&[
+            0,         // Type: Processor Local APIC
+            8,         // Length
+            cpu as u8, // ACPI Processor UID
+            cpu as u8, // APIC ID
+            1, 0, 0, 0, // Flags: Enabled
+        ]);
+    }
+    let len = out.len() as u32;
+    out[4..8].copy_from_slice(&len.to_le_bytes());
+    out[9] = acpi_checksum(&out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

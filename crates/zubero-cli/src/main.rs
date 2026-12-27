@@ -93,6 +93,7 @@ fn main() {
             let mut cfg = VmConfig::default();
             let mut kernel_path: Option<String> = None;
             let mut initrd_path: Option<String> = None;
+            let mut run_whpx = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -140,6 +141,7 @@ fn main() {
                         }
                     }
                     "--dry-run" => {}
+                    "--run-whpx" => run_whpx = true,
                     _ => {}
                 }
                 i += 1;
@@ -176,6 +178,30 @@ fn main() {
                     "kernel loaded: format={} addr={:#x} size={} initrd_size={}",
                     loaded.format, loaded.kernel_addr, loaded.kernel_size, loaded.initrd_size
                 );
+                if run_whpx {
+                    #[cfg(target_os = "windows")]
+                    {
+                        println!(
+                            "starting kernel at {:#x} on WHPX...",
+                            loaded.kernel_addr + 0x200
+                        );
+                        match zubero_vmm::whpx_runner::boot_loaded_kernel(
+                            &mut vm,
+                            loaded.kernel_addr,
+                            ram_bytes as usize,
+                            50_000,
+                        ) {
+                            Ok((exits, _)) => {
+                                println!("\n[WHPX stopped cleanly after {exits} exits]")
+                            }
+                            Err(e) => eprintln!("\n[WHPX exited: {e}]"),
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        eprintln!("--run-whpx is only supported on Windows");
+                    }
+                }
             }
             println!(
                 "vm ready: arch={:?} backend={} memory={} MiB vcpus={} dirty_pages={}",

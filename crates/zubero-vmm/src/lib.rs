@@ -124,6 +124,10 @@ impl VmInstance {
                     x86_64::layout::ACPI_MADT_ADDR,
                 ]);
                 mem.write_bytes(x86_64::layout::ACPI_XSDT_ADDR, &xsdt)?;
+                let fadt = x86_64::build_acpi_fadt();
+                mem.write_bytes(x86_64::layout::ACPI_FADT_ADDR, &fadt)?;
+                let madt = x86_64::build_acpi_madt(config.vcpus);
+                mem.write_bytes(x86_64::layout::ACPI_MADT_ADDR, &madt)?;
             }
             GuestArch::Aarch64 => {
                 let dtb = aarch64::build_arm64_dtb(ram_bytes, config.vcpus, &config.cmdline);

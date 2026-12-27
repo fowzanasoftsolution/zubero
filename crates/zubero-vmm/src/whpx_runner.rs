@@ -14,6 +14,113 @@ use zubero_hv::whpx::{
 };
 use zubero_mem::PAGE_SIZE;
 
+fn init_long_mode_regs(part: &WhpxPartition, entry_rip: u64) -> Result<(), VmmError> {
+    let cs = WhvRegisterValue::segment(0, 0xFFFF_FFFF, x86_64::regs::KERNEL_CS, 0xA09B);
+    let ds = WhvRegisterValue::segment(0, 0xFFFF_FFFF, x86_64::regs::KERNEL_DS, 0xC093);
+    let gdtr = WhvRegisterValue::table(
+        (x86_64::build_long_mode_gdt().len() * 8 - 1) as u16,
+        x86_64::layout::GDT_ADDR,
+    );
+    part.set_registers(
+        0,
+        &[
+            WHV_X64_REGISTER_CR0,
+            WHV_X64_REGISTER_CR3,
+            WHV_X64_REGISTER_CR4,
+            WHV_X64_REGISTER_EFER,
+            WHV_X64_REGISTER_GDTR,
+            WHV_X64_REGISTER_CS,
+            WHV_X64_REGISTER_DS,
+            WHV_X64_REGISTER_ES,
+            WHV_X64_REGISTER_SS,
+            WHV_X64_REGISTER_RSP,
+            WHV_X64_REGISTER_RSI,
+            WHV_X64_REGISTER_RIP,
+            WHV_X64_REGISTER_RFLAGS,
+            WHV_X64_REGISTER_RAX,
+        ],
+        &[
+            WhvRegisterValue::u64(x86_64::regs::CR0_LONG_MODE),
+            WhvRegisterValue::u64(x86_64::layout::PML4_ADDR),
+            WhvRegisterValue::u64(x86_64::regs::CR4_PAE),
+            WhvRegisterValue::u64(x86_64::regs::EFER_LONG_MODE),
+            gdtr,
+            cs,
+            ds,
+            ds,
+            ds,
+            WhvRegisterValue::u64(x86_64::layout::BOOT_STACK_TOP),
+            WhvRegisterValue::u64(x86_64::layout::ZERO_PAGE_ADDR),
+            WhvRegisterValue::u64(entry_rip),
+            WhvRegisterValue::u64(0x2),
+            WhvRegisterValue::u64(0),
+        ],
+    )
+    .map_err(|e| VmmError::Io(e.to_string()))
+}
+
+fn run_exit_loop(
+    part: &WhpxPartition,
+    vm: &mut VmInstance,
+    max_exits: usize,
+    stream_stdout: bool,
+) -> Result<(usize, String), VmmError> {
+    let mut exits = 0usize;
+    let mut last_exit = 0u32;
+    for _ in 0..max_exits {
+        let exit = part.run_vp(0).map_err(|e| VmmError::Io(e.to_string()))?;
+        exits += 1;
+        last_exit = exit.exit_reason;
+        match exit.exit_reason {
+            WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS => {
+                let (is_write, _size, port, rax) = exit.io_port_access();
+                if is_write {
+                    if (COM1_BASE..=COM1_END).contains(&port) {
+                        let byte = (rax & 0xFF) as u8;
+                        vm.serial.write(port - COM1_BASE, byte);
+                        if stream_stdout && port == COM1_BASE {
+                            use std::io::Write;
+                            let _ = std::io::stdout().write_all(&[byte]);
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    let next_rip = exit.rip() + exit.instruction_length();
+                    part.set_registers(
+                        0,
+                        &[WHV_X64_REGISTER_RIP],
+                        &[WhvRegisterValue::u64(next_rip)],
+                    )
+                    .map_err(|e| VmmError::Io(e.to_string()))?;
+                } else {
+                    // Return sensible UART status (THR empty) or 0xFF/0 for unemulated legacy ports.
+                    let val = if (COM1_BASE..=COM1_END).contains(&port) {
+                        vm.serial.read(port - COM1_BASE) as u64
+                    } else {
+                        0
+                    };
+                    let next_rip = exit.rip() + exit.instruction_length();
+                    part.set_registers(
+                        0,
+                        &[WHV_X64_REGISTER_RAX, WHV_X64_REGISTER_RIP],
+                        &[WhvRegisterValue::u64(val), WhvRegisterValue::u64(next_rip)],
+                    )
+                    .map_err(|e| VmmError::Io(e.to_string()))?;
+                }
+            }
+            WHV_RUN_VP_EXIT_REASON_X64_HLT => break,
+            other => {
+                let (gpa, gva) = exit.memory_access_addrs();
+                return Err(VmmError::Io(format!(
+                    "WHPX exit {other:#x} after {exits} exits at rip={:#x} gpa={gpa:#x} gva={gva:#x}",
+                    exit.rip()
+                )));
+            }
+        }
+    }
+    let _ = last_exit;
+    Ok((exits, vm.serial.output_string()))
+}
+
 /// Execute a 64-bit IA-32e long-mode guest payload at `entry_rip` on live Windows WHPX hardware,
 /// capturing COM1 (`0x3F8..=0x3FF`) serial output into `vm.serial`.
 pub fn run_long_mode_payload(
@@ -55,73 +162,30 @@ pub fn run_long_mode_payload(
     let part = WhpxPartition::with_options(1, false).map_err(|e| VmmError::Io(e.to_string()))?;
     part.map_guest_ram(guest.as_ptr(), 0, guest_len as u64)
         .map_err(|e| VmmError::Io(e.to_string()))?;
+    init_long_mode_regs(&part, entry_rip)?;
+    let (_, output) = run_exit_loop(&part, vm, max_exits, false)?;
+    Ok(output)
+}
 
-    let cs = WhvRegisterValue::segment(0, 0xFFFF_FFFF, x86_64::regs::KERNEL_CS, 0xA09B);
-    let ds = WhvRegisterValue::segment(0, 0xFFFF_FFFF, x86_64::regs::KERNEL_DS, 0xC093);
-    let gdtr = WhvRegisterValue::table((gdt.len() * 8 - 1) as u16, x86_64::layout::GDT_ADDR);
-
-    part.set_registers(
-        0,
-        &[
-            WHV_X64_REGISTER_CR0,
-            WHV_X64_REGISTER_CR3,
-            WHV_X64_REGISTER_CR4,
-            WHV_X64_REGISTER_EFER,
-            WHV_X64_REGISTER_GDTR,
-            WHV_X64_REGISTER_CS,
-            WHV_X64_REGISTER_DS,
-            WHV_X64_REGISTER_ES,
-            WHV_X64_REGISTER_SS,
-            WHV_X64_REGISTER_RSP,
-            WHV_X64_REGISTER_RSI,
-            WHV_X64_REGISTER_RIP,
-            WHV_X64_REGISTER_RFLAGS,
-            WHV_X64_REGISTER_RAX,
-        ],
-        &[
-            WhvRegisterValue::u64(x86_64::regs::CR0_LONG_MODE),
-            WhvRegisterValue::u64(x86_64::layout::PML4_ADDR),
-            WhvRegisterValue::u64(x86_64::regs::CR4_PAE),
-            WhvRegisterValue::u64(x86_64::regs::EFER_LONG_MODE),
-            gdtr,
-            cs,
-            ds,
-            ds,
-            ds,
-            WhvRegisterValue::u64(x86_64::layout::BOOT_STACK_TOP),
-            WhvRegisterValue::u64(x86_64::layout::ZERO_PAGE_ADDR),
-            WhvRegisterValue::u64(entry_rip),
-            WhvRegisterValue::u64(0x2),
-            WhvRegisterValue::u64(0),
-        ],
-    )
-    .map_err(|e| VmmError::Io(e.to_string()))?;
-
-    for _ in 0..max_exits {
-        let exit = part.run_vp(0).map_err(|e| VmmError::Io(e.to_string()))?;
-        match exit.exit_reason {
-            WHV_RUN_VP_EXIT_REASON_X64_IO_PORT_ACCESS => {
-                let (is_write, _size, port, rax) = exit.io_port_access();
-                if is_write && (COM1_BASE..=COM1_END).contains(&port) {
-                    vm.serial.write(port - COM1_BASE, (rax & 0xFF) as u8);
-                }
-                let next_rip = exit.rip() + exit.instruction_length();
-                part.set_registers(
-                    0,
-                    &[WHV_X64_REGISTER_RIP],
-                    &[WhvRegisterValue::u64(next_rip)],
-                )
-                .map_err(|e| VmmError::Io(e.to_string()))?;
-            }
-            WHV_RUN_VP_EXIT_REASON_X64_HLT => break,
-            other => {
-                let (gpa, gva) = exit.memory_access_addrs();
-                return Err(VmmError::Io(format!(
-                    "unexpected WHPX exit {other:#x} at rip={:#x} gpa={gpa:#x} gva={gva:#x}",
-                    exit.rip()
-                )));
-            }
-        }
+/// Boot a loaded Linux/Android x86_64 kernel from `vm.mem` on live Windows WHPX silicon,
+/// entering `startup_64` at `kernel_addr + 0x200` and streaming COM1 output to stdout.
+pub fn boot_loaded_kernel(
+    vm: &mut VmInstance,
+    kernel_addr: u64,
+    ram_bytes: usize,
+    max_exits: usize,
+) -> Result<(usize, String), VmmError> {
+    if !matches!(is_hypervisor_present(), Ok(true)) {
+        return Err(VmmError::Io("WHPX hypervisor not enabled on host".into()));
     }
-    Ok(vm.serial.output_string())
+    let mut backing = vec![0u8; ram_bytes + PAGE_SIZE];
+    let start = (PAGE_SIZE - (backing.as_ptr() as usize % PAGE_SIZE)) % PAGE_SIZE;
+    let guest = &mut backing[start..start + ram_bytes];
+    vm.mem.read_bytes(0, guest)?;
+
+    let part = WhpxPartition::with_options(1, true).map_err(|e| VmmError::Io(e.to_string()))?;
+    part.map_guest_ram(guest.as_ptr(), 0, ram_bytes as u64)
+        .map_err(|e| VmmError::Io(e.to_string()))?;
+    init_long_mode_regs(&part, kernel_addr + 0x200)?;
+    run_exit_loop(&part, vm, max_exits, true)
 }

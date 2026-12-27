@@ -56,19 +56,33 @@ pub fn load_x86_64_kernel(
     };
 
     let cmd_bytes = cmdline.as_bytes();
-    if cmd_bytes.len() >= x86_64::layout::CMDLINE_MAX_SIZE {
+    if cmd_bytes.len() + 1 >= x86_64::layout::CMDLINE_MAX_SIZE {
         return Err(VmmError::InvalidConfig("cmdline exceeds 4 KiB".into()));
     }
     mem.write_bytes(x86_64::layout::CMDLINE_ADDR, cmd_bytes)?;
+    mem.write_bytes(x86_64::layout::CMDLINE_ADDR + cmd_bytes.len() as u64, &[0])?;
 
     let e820 = x86_64::build_e820_map(ram_bytes);
-    let bp = x86_64::build_boot_params(
+    let mut bp = x86_64::build_boot_params(
         x86_64::layout::CMDLINE_ADDR,
-        cmd_bytes.len(),
+        cmd_bytes.len() + 1,
         initrd_addr,
         initrd_size,
         &e820,
     );
+    // For bzImage, preserve the kernel's own setup_header metadata before our overrides.
+    if format == "bzImage" && kernel_bytes.len() >= 0x290 {
+        let hdr_end = 0x202 + kernel_bytes[0x201] as usize;
+        let copy_end = hdr_end.min(0x290).min(kernel_bytes.len());
+        bp[0x1F1..copy_end].copy_from_slice(&kernel_bytes[0x1F1..copy_end]);
+        // Re-apply VMM-owned boot fields.
+        bp[0x210] = 0xFF; // type_of_loader = undefined/custom VMM
+        bp[0x211] |= 0x81; // LOADED_HIGH | CAN_USE_HEAP
+        bp[0x218..0x21C].copy_from_slice(&(initrd_addr as u32).to_le_bytes());
+        bp[0x21C..0x220].copy_from_slice(&(initrd_size as u32).to_le_bytes());
+        bp[0x228..0x22C].copy_from_slice(&(x86_64::layout::CMDLINE_ADDR as u32).to_le_bytes());
+        bp[0x238..0x23C].copy_from_slice(&((cmd_bytes.len() + 1) as u32).to_le_bytes());
+    }
     mem.write_bytes(x86_64::layout::ZERO_PAGE_ADDR, &bp)?;
 
     // Install long-mode GDT and identity-mapped page tables (1 GiB, 2 MiB huge pages).
