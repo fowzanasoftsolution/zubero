@@ -159,7 +159,7 @@ fn wide_nul(s: &str) -> Vec<u16> {
 
 /// Convert RGBA8 pixels to Win32 top-down BGRA8 in-place.
 fn rgba_to_bgra(buf: &mut [u8]) {
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
 }

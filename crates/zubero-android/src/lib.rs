@@ -325,7 +325,7 @@ pub fn unsparse_to_file(src: &std::path::Path, dst: &std::path::Path) -> Result<
                 reader
                     .read_exact(&mut word)
                     .map_err(|_| AndroidError::Truncated("FILL chunk word"))?;
-                for chunk in buf.chunks_exact_mut(4) {
+                for chunk in buf.as_chunks_mut::<4>().0 {
                     chunk.copy_from_slice(&word);
                 }
                 let mut rem = chunk_sz * blk_sz;
