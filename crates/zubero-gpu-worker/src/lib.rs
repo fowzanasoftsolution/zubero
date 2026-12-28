@@ -239,6 +239,33 @@ impl GpuWorkerServer {
                 height: self.framebuffer.height,
                 pixels: self.framebuffer.pixels.clone(),
             },
+            GpuCommand::PresentFrame {
+                width,
+                height,
+                pixels,
+            } => {
+                let expected = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if width == 0
+                    || height == 0
+                    || width > 8192
+                    || height > 8192
+                    || expected != Some(pixels.len())
+                {
+                    return GpuResponse::Error(
+                        "invalid presented frame dimensions or payload".into(),
+                    );
+                }
+                self.framebuffer = ScanoutFramebuffer {
+                    width,
+                    height,
+                    pixels,
+                    frame_count: self.framebuffer.frame_count,
+                };
+                self.framebuffer.flush();
+                GpuResponse::Ok
+            }
             GpuCommand::ResourceFlush => GpuResponse::Flushed {
                 frame_count: self.framebuffer.flush(),
             },
@@ -382,6 +409,42 @@ mod tests {
         server.serve_one(&listener).unwrap();
         client.join().unwrap();
         assert_eq!(server.framebuffer.frame_count, 1);
+    }
+
+    #[test]
+    fn presented_frame_replaces_scanout_and_rejects_bad_payload() {
+        let mut server = GpuWorkerServer::new(GpuBackend::Software2d);
+        let frame = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        assert_eq!(
+            server.handle_command(GpuCommand::PresentFrame {
+                width: 2,
+                height: 2,
+                pixels: frame.clone(),
+            }),
+            GpuResponse::Ok
+        );
+        match server.handle_command(GpuCommand::GetFramebuffer) {
+            GpuResponse::Framebuffer {
+                width,
+                height,
+                pixels,
+            } => {
+                assert_eq!((width, height), (2, 2));
+                assert_eq!(pixels, frame);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert_eq!(server.framebuffer.frame_count, 1);
+        assert!(matches!(
+            server.handle_command(GpuCommand::PresentFrame {
+                width: 2,
+                height: 2,
+                pixels: vec![0; 4],
+            }),
+            GpuResponse::Error(_)
+        ));
     }
 
     #[test]

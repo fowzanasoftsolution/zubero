@@ -22,7 +22,7 @@ For full design rationale and long-term goals, see [project-zubero-blueprint-v2.
 | VirtIO 1.2 MMIO & PCI devices | Done | `VIRTIO_F_VERSION_1`, persistent multi-queue `SplitVirtqueue`, scatter-gather file-backed `virtio-blk` (with CoW overlay & `RO`), `virtio-console`, `virtio-vsock`, `virtio-input`, `virtio-balloon`; PCI config mechanism #1 + modern `virtio-pci`; host-side legacy LZ4 multi-frame ramdisk expansion |
 | Goldfish guest graphics plumbing | Done | Goldfish address-space PCI device + allocator usage patch, Goldfish Pipe v2, ASG transport with host `renderControl` responder, vsock qemud sensors (`QEMUD_SENSORS_MASK=0x00ff`) |
 | Multi-process `ZUBR` IPC & snapshots | Done | Continuous `zubero-vmm` + `zubero-gpu-worker` daemons, `zubero-cli control`, dirty-page `ZBSN` snapshot save/restore |
-| Desktop window (`zubero-ui`) | Partial | Headless client + optional zero-dep Win32 GDI window (`--features gui` on Windows) with input forwarding |
+| Desktop window (`zubero-ui`) | Partial | Headless client + optional zero-dep Win32 GDI window (`--features gui` on Windows) pulling live guest frames from `zubero-gpu-worker` (`GetFramebuffer`) with input forwarding |
 | Native 3D GPU (`rutabaga_gfx` / `virglrenderer`) | Partial | `zubero-gpu-worker` dynamically loads `rutabaga_gfx_ffi` (`rutabaga_init` + resource 3D/blob/submit API) and selects `venus`/`lavapipe`/`gfxstream` via `--backend`, falling back to `Software2d` when the native library, capset, or Vulkan driver is unavailable; requires a host build of `rutabaga_gfx_ffi` + `virglrenderer` (not vendored) |
 
 ---
@@ -53,12 +53,12 @@ flowchart LR
 | [`crates/zubero-arch`](crates/zubero-arch) | `x86_64` (E820, Linux `boot_params`, GDT/4-level identity page tables, ACPI RSDP/XSDT/DSDT/FADT/MADT) and `aarch64` (FDT/DTB encoder, GICv3, PL011 UART) |
 | [`crates/zubero-hv`](crates/zubero-hv) | `X86Vcpu` / `Arm64Vcpu` traits, live Windows WHPX backend (`WinHvPlatform.dll`), Linux `/dev/kvm` ioctl backend, macOS HVF contract, and deterministic `software` backend |
 | [`crates/zubero-virtio`](crates/zubero-virtio) | VirtIO 1.2 MMIO transport, `MmioBus`, persistent `SplitVirtqueue`, and devices (`blk` with file/CoW backing & `RO`, `console`, `vsock`, `input`, `balloon`, `net`, `snd`) |
-| [`crates/zubero-android`](crates/zubero-android) | `boot.img` (v0–v4) & `vendor_boot.img` (v3–v4) parsers, legacy LZ4 multi-frame `ramdisk.img` decompression, `bzImage` parser, `bootconfig` builder, streaming `simg` unsparser (`unsparse_to_file`), and 24-byte ADB-over-`vsock` framing |
+| [`crates/zubero-android`](crates/zubero-android) | `boot.img` (v0–v4) & `vendor_boot.img` (v3–v4) parsers, legacy LZ4 multi-frame `ramdisk.img` decompression/compression/repacking, `bzImage` parser, `bootconfig` builder, streaming `simg` unsparser (`unsparse_to_file`), and 24-byte ADB-over-`vsock` framing |
 | [`crates/zubero-gpu-proto`](crates/zubero-gpu-proto) | Versioned `ZUBR` binary framing for `ControlRequest`/`ControlResponse`, `GpuCommand`/`GpuResponse`, and display handle descriptors |
 | [`crates/zubero-gpu-worker`](crates/zubero-gpu-worker) | Sandboxed GPU worker TCP server, `Software2d` RGBA8 scanout framebuffer, dynamic `rutabaga_gfx_ffi` FFI runtime (`Venus`, `Lavapipe`, `Gfxstream`) with runtime fallback to `Software2d` |
 | [`crates/zubero-guestd`](crates/zubero-guestd) | Minimal guest daemon coordinating display blank, quiesced suspend/resume, and shutdown over `vsock` port `5566` |
 | [`crates/zubero-vmm`](crates/zubero-vmm) | Core VMM orchestrator, kernel/`boot.img`/ramdisk loader, WHPX run loop (`COM1`, `i8254 PIT`, `IOAPIC`, ACPI PM timer, watchdog cancel), PCI + modern `virtio-pci`, Goldfish address-space/pipe/ASG host, vsock qemud sensors + ADB bridge, control IPC server, and `ZBSN` snapshots |
-| [`crates/zubero-cli`](crates/zubero-cli) | Headless CLI controller (`info`, `version`, `inspect-boot`, `unsparse`, `boot`, `whpx-smoke`, `control`) |
+| [`crates/zubero-cli`](crates/zubero-cli) | Headless CLI controller (`info`, `version`, `inspect-boot`, `unsparse`, `ramdisk`, `boot`, `whpx-smoke`, `control`) |
 | [`crates/zubero-ui`](crates/zubero-ui) | Headless UI state (`FrameStats`, `SensorState`, `KeymapConfig`), `ZUBR` IPC client, and optional Win32 GDI window (`--features gui`) |
 | [`aosp/device/zubero/virt`](aosp/device/zubero/virt) | AOSP device tree scaffold (`BoardConfig.mk`, `device.mk`, `init.zubero.rc`, SELinux policy, image fetch scripts) |
 
@@ -112,7 +112,21 @@ cargo run --release -p zubero-cli -- inspect-boot path/to/boot.img
 
 # Stream-convert a sparse Android image (.simg) to a raw disk image
 cargo run --release -p zubero-cli -- unsparse system.img system.raw
+
+# Decompress, compress, or normalize a legacy-LZ4 ramdisk image
+cargo run --release -p zubero-cli -- ramdisk decompress ramdisk.img ramdisk.cpio
+cargo run --release -p zubero-cli -- ramdisk compress ramdisk.cpio ramdisk.img
+cargo run --release -p zubero-cli -- ramdisk repack ramdisk.img ramdisk.repacked.img
+
+# Normalize a stock Android 15 ramdisk.img for direct `--initrd` boot
+cargo run --release -p zubero-cli -- ramdisk prepare ramdisk.img ramdisk.prepared.img
 ```
+
+`ramdisk prepare` normalizes the stock multi-archive cpio payload (adds
+`/init.ranchu.rc`, points `fstab.ranchu` at `/dev/block/vdd` without AVB
+metadata verification, and reorders `modules.load` for the built-in ranchu
+drivers) and recompresses it as legacy LZ4. The resulting image boots the
+stock Android 15 `google_apis` system/vendor images to `sys.boot_completed=1`.
 
 ### Boot an Android Kernel (Dry-Run or Live WHPX)
 
@@ -136,9 +150,43 @@ cargo run --release -p zubero-cli -- boot \
   --cmdline "console=ttyS0 earlycon=uart,io,0x3f8,115200 clocksource=acpi_pm androidboot.hardware=ranchu" \
   --run-whpx \
   --run-seconds 15
+
+# Boot and stream guest-rendered frames to a managed GPU worker
+cargo run --release -p zubero-cli -- boot \
+  --arch x86_64 \
+  --memory-mb 2048 \
+  --vcpus 1 \
+  --kernel path/to/kernel-ranchu \
+  --initrd path/to/ramdisk.prepared.img \
+  --disk path/to/system.raw \
+  --disk path/to/vendor.raw \
+  --run-whpx \
+  --run-seconds 180 \
+  --spawn-gpu-worker ./target/release/zubero-gpu-worker
 ```
 
-> **Note:** On Windows WHPX, Android 15 (`kernel-ranchu`) boots to `sys.boot_completed=1` using the `asg` graphics transport, multi-queue `virtio-pci` devices, writable CoW disk attachments, and host decompression of the stock legacy-LZ4 multi-frame `ramdisk.img`. `adb shell` is exposed through the host vsock-to-TCP bridge (`adb connect 127.0.0.1:5555`). Set `ZUBERO_GFX_DEBUG=1` or `ZUBERO_VSOCK_DEBUG=1` for Goldfish/ASG or vsock bridge tracing.
+> **Note:** On Windows WHPX, Android 15 (`kernel-ranchu`) boots to `sys.boot_completed=1` using the `asg` graphics transport, multi-queue `virtio-pci` devices, writable CoW disk attachments, and a prepared legacy-LZ4 `ramdisk.img` (`zubero-cli ramdisk prepare`). `adb shell` is exposed through the host vsock-to-TCP bridge (`adb connect 127.0.0.1:5555`); override the bridge port with `ZUBERO_VSOCK_HOST_PORT`.
+
+The ASG host tracks guest-created DMA color buffers through Goldfish BAR1
+address-space allocations and reads the posted pixels directly from guest
+memory on `rcFBPost`, so the in-guest Android RenderEngine output (ANGLE on
+SwiftShader in stock `google_apis` images) is captured as RGBA8 frames without
+host GL. `zubero-cli boot --gpu host:port` or `--spawn-gpu-worker path`
+forwards each posted frame to `zubero-gpu-worker` as a `PresentFrame` command;
+`zubero-ui --features gui --window --gpu host:port` then pulls the latest
+scanout with `GetFramebuffer` and draws it in the native Win32 window. When
+using `--spawn-gpu-worker`, the CLI prints the ephemeral worker address to
+attach the UI window.
+
+To avoid Bluetooth HAL churn under the emulated transport (the stock
+`google_apis` vendor image aborts `com.google.android.bluetooth` at
+`stack_manager.cc:57` when no host Bluetooth backend is present), the test
+vendor image can be patched to remove the Bluetooth feature/HAL declarations
+and `bt_vhci_forwarder` init service from `/vendor/etc/permissions/android.hardware.bluetooth.xml`,
+`/vendor/etc/permissions/handheld_core_hardware.xml`,
+`/vendor/etc/vintf/manifest/bluetooth-service-default.xml`,
+`/vendor/etc/init/bluetooth-service-default.rc`, and
+`/vendor/etc/init/hw/init.ranchu.rc`.
 
 ---
 

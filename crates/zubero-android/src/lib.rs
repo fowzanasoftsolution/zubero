@@ -3,8 +3,16 @@
 
 use std::fmt;
 
+mod cpio;
 mod ramdisk;
-pub use ramdisk::{decompress_lz4_legacy_ramdisk, is_lz4_legacy_ramdisk, LZ4_LEGACY_MAGIC};
+pub use cpio::{
+    build_cpio_newc_archives, parse_cpio_newc_archives, CpioNewcArchive, CpioNewcEntry,
+};
+pub use ramdisk::{
+    compress_lz4_legacy_ramdisk, decompress_lz4_legacy_ramdisk, is_lz4_legacy_ramdisk,
+    prepare_lz4_legacy_ramdisk, prepare_ramdisk_cpio, repack_lz4_legacy_ramdisk, LZ4_LEGACY_MAGIC,
+    ZUBERO_INIT_RC,
+};
 
 pub const BOOT_MAGIC: &[u8; 8] = b"ANDROID!";
 pub const VENDOR_BOOT_MAGIC: &[u8; 8] = b"VNDRBOOT";
@@ -22,6 +30,7 @@ pub enum AndroidError {
     UnsupportedVersion(u32),
     InvalidChunk(u16),
     InvalidLz4(&'static str),
+    InvalidCpio(&'static str),
     Io(String),
 }
 
@@ -33,6 +42,7 @@ impl fmt::Display for AndroidError {
             Self::UnsupportedVersion(v) => write!(f, "unsupported boot header version: {v}"),
             Self::InvalidChunk(c) => write!(f, "invalid sparse chunk type: {c:#x}"),
             Self::InvalidLz4(what) => write!(f, "invalid legacy LZ4 ramdisk: {what}"),
+            Self::InvalidCpio(what) => write!(f, "invalid cpio ramdisk: {what}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }

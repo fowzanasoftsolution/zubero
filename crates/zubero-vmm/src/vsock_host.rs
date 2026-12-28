@@ -30,17 +30,12 @@ const EPHEMERAL_PORT_MAX: u32 = 55000;
 /// 5000). The Android sensors HAL opens `pipe:qemud:sensors` over AF_VSOCK and
 /// aborts if this connection fails.
 const QEMUD_SENSORS_PORT: u32 = 5000;
-const QEMUD_SERVICE_NAME: &[u8] = b"pipe:qemud:sensors";
 /// Bitmask of emulated sensors advertised to the HAL: handles 0..7
 /// (acceleration, gyroscope, magnetic-field, orientation, temperature,
 /// proximity, light, pressure).
 const QEMUD_SENSORS_MASK: u32 = 0x00ff;
 const QEMUD_MAX_FRAME: usize = 1024 * 1024;
 const QEMUD_ANNOUNCE_MAX: usize = 64;
-
-fn debug_enabled() -> bool {
-    std::env::var_os("ZUBERO_VSOCK_DEBUG").is_some()
-}
 
 /// Minimal host-side `qemud` sensors service matching the wire protocol used
 /// by Android's `qemu_pipe_open_ns("qemud", "sensors")` transport: the guest
@@ -77,9 +72,6 @@ impl QemudSensors {
         let Ok(cmd) = std::str::from_utf8(payload) else {
             return;
         };
-        if debug_enabled() {
-            eprintln!("[vsock] qemud sensors cmd={cmd:?}");
-        }
         if cmd == "list-sensors" {
             let reply = format!("{QEMUD_SENSORS_MASK}");
             Self::queue_frame(out, reply.as_bytes());
@@ -135,17 +127,7 @@ impl QemudSensors {
         if !self.announced {
             self.announce_buf.extend_from_slice(data);
             if let Some(nul) = self.announce_buf.iter().position(|&b| b == 0) {
-                let announce = self.announce_buf[..nul].to_vec();
                 let rest = self.announce_buf[nul + 1..].to_vec();
-                if debug_enabled() {
-                    eprintln!(
-                        "[vsock] qemud sensors announce {:?}",
-                        String::from_utf8_lossy(&announce)
-                    );
-                }
-                if !announce.starts_with(QEMUD_SERVICE_NAME) && debug_enabled() {
-                    eprintln!("[vsock] qemud sensors unexpected announce");
-                }
                 self.announced = true;
                 self.announce_buf.clear();
                 self.inbuf.extend_from_slice(&rest);
@@ -398,24 +380,14 @@ impl VsockHostBridge {
                 match listener.accept() {
                     Ok((stream, peer)) => accepted.push((stream, peer)),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        if debug_enabled() {
-                            eprintln!("[vsock] accept error: {e}");
-                        }
-                        break;
-                    }
+                    Err(_) => break,
                 }
             }
         }
-        for (stream, peer) in accepted {
+        for (stream, _peer) in accepted {
             let _ = stream.set_nonblocking(true);
             let _ = stream.set_nodelay(true);
             let host_port = self.alloc_host_port();
-            if debug_enabled() {
-                eprintln!(
-                    "[vsock] tcp connect {peer} -> host_port={host_port} guest_port={VSOCK_ADB_PORT}"
-                );
-            }
             self.connections.push(VsockConnection {
                 host_port,
                 guest_port: VSOCK_ADB_PORT,
@@ -454,12 +426,6 @@ impl VsockHostBridge {
                 self.connections.retain(|c| {
                     !(c.host_port == QEMUD_SENSORS_PORT && c.guest_port == hdr.src_port)
                 });
-                if debug_enabled() {
-                    eprintln!(
-                        "[vsock] guest qemud request src_port={} dst_port={} src_cid={} dst_cid={}",
-                        hdr.src_port, hdr.dst_port, hdr.src_cid, hdr.dst_cid
-                    );
-                }
                 self.connections.push(VsockConnection {
                     host_port: QEMUD_SENSORS_PORT,
                     guest_port: hdr.src_port,
@@ -498,17 +464,6 @@ impl VsockHostBridge {
             let Some(idx) = conn_idx else {
                 // Guest-initiated connection to a host port we don't serve, or a
                 // packet for an already-closed connection: reset it.
-                if debug_enabled() {
-                    eprintln!(
-                        "[vsock] unknown guest pkt op={} len={} src_port={} dst_port={} src_cid={} dst_cid={}",
-                        hdr.op,
-                        pkt.payload.len(),
-                        hdr.src_port,
-                        hdr.dst_port,
-                        hdr.src_cid,
-                        hdr.dst_cid
-                    );
-                }
                 if hdr.op != VIRTIO_VSOCK_OP_RST {
                     let reply = VsockHeader {
                         src_cid: VSOCK_HOST_CID,
@@ -532,17 +487,6 @@ impl VsockHostBridge {
             }
             conn.guest_fwd_cnt = hdr.fwd_cnt;
             conn.credit_requested = false;
-            if debug_enabled() {
-                eprintln!(
-                    "[vsock] guest pkt op={} len={} flags={} buf_alloc={} fwd_cnt={} host_port={}",
-                    hdr.op,
-                    pkt.payload.len(),
-                    hdr.flags,
-                    hdr.buf_alloc,
-                    hdr.fwd_cnt,
-                    conn.host_port
-                );
-            }
             match hdr.op {
                 VIRTIO_VSOCK_OP_RESPONSE => {
                     conn.established = true;

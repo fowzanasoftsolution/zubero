@@ -98,7 +98,7 @@ impl GoldfishPipe {
     }
 
     pub fn mmio_read(&mut self, offset: u64, _size: usize) -> u64 {
-        let val = match offset {
+        (match offset {
             PIPE_REG_VERSION => PIPE_VERSION_V2,
             PIPE_REG_GET_SIGNALLED => 0,
             PIPE_REG_SIGNAL_BUFFER_HIGH => self.signal_buf_high,
@@ -107,21 +107,11 @@ impl GoldfishPipe {
             PIPE_REG_OPEN_BUFFER_HIGH => self.open_buf_high,
             PIPE_REG_OPEN_BUFFER_LOW => self.open_buf_low,
             _ => 0,
-        };
-        if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() && offset != PIPE_REG_GET_SIGNALLED {
-            eprintln!("[goldfish-pipe] rd off={offset:#x} -> {val:#x}");
-        }
-        val as u64
+        }) as u64
     }
 
     pub fn mmio_write(&mut self, offset: u64, _size: usize, value: u64, mem: &mut GuestMemoryMap) {
         let val = value as u32;
-        static WR_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if std::env::var_os("ZUBERO_GFX_DEBUG").is_some()
-            && WR_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30
-        {
-            eprintln!("[goldfish-pipe] wr off={offset:#x} val={val:#x}");
-        }
         match offset {
             PIPE_REG_SIGNAL_BUFFER_HIGH => self.signal_buf_high = val,
             PIPE_REG_SIGNAL_BUFFER_LOW => self.signal_buf_low = val,
@@ -139,7 +129,6 @@ impl GoldfishPipe {
     }
 
     fn handle_cmd(&mut self, channel_id: u32, mem: &mut GuestMemoryMap) {
-        let debug = std::env::var_os("ZUBERO_GFX_DEBUG").is_some();
         let id = channel_id as i32;
         let open_paddr = self.open_buf_paddr();
         let cmd_buf = if let Some(ch) = self.channels.get(&id) {
@@ -150,9 +139,6 @@ impl GoldfishPipe {
             0
         };
         if cmd_buf == 0 {
-            if debug {
-                eprintln!("[goldfish-pipe] id={id} no cmd_buf (open={open_paddr:#x})");
-            }
             return;
         }
         let Ok(cmd) = mem.read_u32(cmd_buf) else {
@@ -164,11 +150,6 @@ impl GoldfishPipe {
         } else {
             id
         };
-
-        static CMD_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if debug && CMD_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
-            eprintln!("[goldfish-pipe] cmd={cmd} id={id} cmd_buf={cmd_buf:#x}");
-        }
 
         match cmd {
             PIPE_CMD_OPEN => {
@@ -222,12 +203,6 @@ impl GoldfishPipe {
                     ch.cmd_buf_paddr = cmd_buf;
                     if !ch.service_identified && !first_data.is_empty() {
                         let name = String::from_utf8_lossy(&first_data);
-                        if debug {
-                            eprintln!(
-                                "[goldfish-pipe] id={id} open service={:?}",
-                                name.trim_end_matches('\0')
-                            );
-                        }
                         if name.contains("GLProcessPipe") {
                             let puid = self.next_puid;
                             self.next_puid = self.next_puid.saturating_add(1);
@@ -238,9 +213,6 @@ impl GoldfishPipe {
                         ch.service_identified = true;
                     } else if ch.is_sensors && !first_data.is_empty() {
                         let msg = String::from_utf8_lossy(&first_data);
-                        if debug {
-                            eprintln!("[goldfish-pipe] id={id} sensors tx={msg:?}");
-                        }
                         if msg.contains("list-sensors") {
                             // qemud framing: 4-hex-digit length + payload ("0" = no sensors)
                             ch.rx_queue.extend(b"00010");

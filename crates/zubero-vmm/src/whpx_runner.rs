@@ -355,16 +355,7 @@ fn try_emulate_mmio(
         } else {
             read_guest_reg(part, reg_idx, mem_size, rex_present)?
         };
-        if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-            eprintln!(
-                "[mmio] WR gpa={gpa:#x} sz={mem_size} val={value:#x} rip={:#x} next={next_rip:#x}",
-                exit.rip()
-            );
-        }
         if is_ioapic {
-            if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-                eprintln!("[ioapic] wr off={:#x} val={value:#x}", gpa - IOAPIC_BASE);
-            }
             vm.ioapic.write(gpa, value as u32);
             sync_timer_irq(vm, timer);
         } else if is_goldfish_as {
@@ -372,10 +363,7 @@ fn try_emulate_mmio(
         } else if is_goldfish_pipe {
             vm.goldfish_pipe_write(gpa, mem_size, value);
         } else if vm.mmio_bus.write_sized(gpa, mem_size, value) {
-            let (done, irq_opt) = vm.dispatch_mmio_notify(gpa)?;
-            if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-                eprintln!("[notify] gpa={gpa:#x} done={done} irq={irq_opt:?} sel={:#x} redir14={:08x}/{:08x}", vm.ioapic.reg_sel, vm.ioapic.redir[28], vm.ioapic.redir[29]);
-            }
+            let (_done, irq_opt) = vm.dispatch_mmio_notify(gpa)?;
             if let Some(irq) = irq_opt {
                 inject_irq(part, vm, irq);
             }
@@ -410,12 +398,6 @@ fn try_emulate_mmio(
                 val &= 0xFFFF_FFFF;
             }
         }
-        if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-            eprintln!(
-                "[mmio] RD gpa={gpa:#x} sz={mem_size} val={val:#x} rip={:#x} next={next_rip:#x}",
-                exit.rip()
-            );
-        }
         write_guest_reg(part, reg_idx, dest_size, rex_present, val)?;
         part.set_registers(
             0,
@@ -440,31 +422,39 @@ fn inject_irq(part: &WhpxPartition, vm: &VmInstance, irq: u32) {
         // Single-vCPU guest: deliver to the BSP regardless of the
         // logical/physical destination fields Linux programs.
         let _ = dest;
-        let res = part.request_interrupt(0, vector);
-        if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-            eprintln!("[irq] inj irq={irq} dest={dest} vec={vector:#x} res={res:?}");
-        }
-    } else if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-        eprintln!(
-            "[irq] skip irq={irq} entry={entry:#x} masked={masked} vec={vector:#x} dest={dest}"
-        );
+        let _ = part.request_interrupt(0, vector);
     }
+}
+
+pub type FrameCallback<'a> = &'a mut dyn FnMut(u32, u32, &[u8]);
+
+struct ExitLoopOptions<'a> {
+    max_exits: usize,
+    stream_stdout: bool,
+    break_on_hlt: bool,
+    run_for: std::time::Duration,
+    on_frame: Option<FrameCallback<'a>>,
 }
 
 fn run_exit_loop(
     part: &WhpxPartition,
     vm: &mut VmInstance,
-    max_exits: usize,
-    stream_stdout: bool,
-    break_on_hlt: bool,
-    run_for: std::time::Duration,
     timer: &TimerIrqShared,
+    options: ExitLoopOptions<'_>,
 ) -> Result<(usize, String), VmmError> {
+    let ExitLoopOptions {
+        max_exits,
+        stream_stdout,
+        break_on_hlt,
+        run_for,
+        mut on_frame,
+    } = options;
     let mut exits = 0usize;
     let mut last_exit = 0u32;
     let pm_start = std::time::Instant::now();
     let deadline = pm_start + run_for;
     let mut last_vsock_pump = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut last_frame_seq = 0u64;
     for _ in 0..max_exits {
         if std::time::Instant::now() >= deadline {
             break;
@@ -474,13 +464,19 @@ fn run_exit_loop(
         {
             last_vsock_pump = std::time::Instant::now();
             if let Ok(Some(irq)) = vm.pump_vsock_host() {
-                if std::env::var_os("ZUBERO_VSOCK_DEBUG").is_some() {
-                    eprintln!("[vsock] inject rx irq={irq}");
-                }
                 inject_irq(part, vm, irq);
             }
             if !vm.asg_contexts.is_empty() {
                 vm.pump_asg();
+            }
+            let seq = vm.frame_sequence();
+            if seq != last_frame_seq {
+                if let Some(frame) = vm.graphics.latest_frame() {
+                    last_frame_seq = seq;
+                    if let Some(cb) = on_frame.as_deref_mut() {
+                        cb(frame.width, frame.height, &frame.pixels);
+                    }
+                }
             }
         }
         let exit = part.run_vp(0).map_err(|e| VmmError::Io(e.to_string()))?;
@@ -499,17 +495,8 @@ fn run_exit_loop(
                             let _ = std::io::stdout().flush();
                         }
                     } else if port == 0xCF8 {
-                        if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-                            eprintln!("[pci] CF8 wr {rax:#x}");
-                        }
                         vm.pci.set_address(rax as u32);
                     } else if (0xCFC..=0xCFF).contains(&port) {
-                        if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-                            eprintln!(
-                                "[pci] CFC wr off={:#x} sz={size} val={rax:#x}",
-                                port - 0xCFC
-                            );
-                        }
                         vm.pci_config_write(port - 0xCFC, size as usize, rax);
                     } else if matches!(port, 0x40..=0x43 | 0x61) {
                         vm.pit.write(port, (rax & 0xFF) as u8);
@@ -529,15 +516,7 @@ fn run_exit_loop(
                     } else if port == 0xCF8 {
                         vm.pci.address as u64
                     } else if (0xCFC..=0xCFF).contains(&port) {
-                        let v = vm.pci_config_read(port - 0xCFC, size as usize);
-                        if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-                            eprintln!(
-                                "[pci] CFC rd off={:#x} sz={size} val={v:#x} addr={:#x}",
-                                port - 0xCFC,
-                                vm.pci.address
-                            );
-                        }
-                        v
+                        vm.pci_config_read(port - 0xCFC, size as usize)
                     } else if matches!(port, 0x40..=0x43 | 0x61) {
                         vm.pit.read(port) as u64
                     } else if port == x86_64::layout::PM_TMR_PORT {
@@ -667,11 +646,14 @@ pub fn run_long_mode_payload(
     let (_, output) = run_exit_loop(
         &part,
         vm,
-        max_exits,
-        false,
-        true,
-        std::time::Duration::from_secs(15),
         &timer,
+        ExitLoopOptions {
+            max_exits,
+            stream_stdout: false,
+            break_on_hlt: true,
+            run_for: std::time::Duration::from_secs(15),
+            on_frame: None,
+        },
     )?;
     Ok(output)
 }
@@ -684,6 +666,19 @@ pub fn boot_loaded_kernel(
     ram_bytes: usize,
     max_exits: usize,
     run_seconds: u64,
+) -> Result<(usize, String), VmmError> {
+    boot_loaded_kernel_with_frames(vm, kernel_addr, ram_bytes, max_exits, run_seconds, None)
+}
+
+/// Like [`boot_loaded_kernel`], additionally invoking `on_frame(width, height, rgba)`
+/// whenever the guest posts a new framebuffer through ASG `rcFBPost`.
+pub fn boot_loaded_kernel_with_frames(
+    vm: &mut VmInstance,
+    kernel_addr: u64,
+    ram_bytes: usize,
+    max_exits: usize,
+    run_seconds: u64,
+    on_frame: Option<FrameCallback<'_>>,
 ) -> Result<(usize, String), VmmError> {
     if !matches!(is_hypervisor_present(), Ok(true)) {
         return Err(VmmError::Io("WHPX hypervisor not enabled on host".into()));
@@ -799,11 +794,14 @@ pub fn boot_loaded_kernel(
     let res = run_exit_loop(
         &part,
         vm,
-        max_exits,
-        true,
-        false,
-        std::time::Duration::from_secs(run_seconds),
         &timer,
+        ExitLoopOptions {
+            max_exits,
+            stream_stdout: true,
+            break_on_hlt: false,
+            run_for: std::time::Duration::from_secs(run_seconds),
+            on_frame,
+        },
     );
     stop.store(true, Ordering::Release);
     let _ = timer_thread.join();

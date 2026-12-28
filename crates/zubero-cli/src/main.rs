@@ -4,8 +4,94 @@ use std::net::TcpStream;
 use zubero_android::{BootImageHeader, VendorBootHeader};
 use zubero_arch::GuestArch;
 use zubero_gpu_proto::{read_frame, write_frame, ControlRequest, ControlResponse};
+#[cfg(target_os = "windows")]
+use zubero_gpu_proto::{GpuCommand, GpuResponse};
 use zubero_hv::probe_host;
 use zubero_vmm::{VmConfig, VmInstance};
+
+#[cfg(target_os = "windows")]
+fn send_gpu_command(addr: &str, cmd: &GpuCommand) -> Result<GpuResponse, String> {
+    let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
+    write_frame(&mut stream, &cmd.encode()).map_err(|e| e.to_string())?;
+    let raw = read_frame(&mut stream).map_err(|e| e.to_string())?;
+    GpuResponse::decode(&raw).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_gpu(addr: &str) -> bool {
+    for _ in 0..40 {
+        if matches!(
+            send_gpu_command(addr, &GpuCommand::Ping),
+            Ok(GpuResponse::Pong)
+        ) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+/// Spawn `zubero-gpu-worker --listen 127.0.0.1:0` and return the child plus
+/// the ephemeral listen address parsed from its startup output.
+#[cfg(target_os = "windows")]
+fn spawn_gpu_worker(path: &str) -> Result<(std::process::Child, String), String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(path)
+        .args(["--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {path}: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "gpu worker stdout unavailable".to_string())?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let addr = loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read gpu worker output: {e}"))?;
+        if n == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("gpu worker exited before listening".into());
+        }
+        if let Some(rest) = line.split("listening on ").nth(1) {
+            if let Some(addr) = rest.split_whitespace().next() {
+                break addr.to_string();
+            }
+        }
+    };
+    println!("[gpu] spawned worker {path} on {addr}");
+    Ok((child, addr))
+}
+
+/// Forward guest framebuffers to `zubero-gpu-worker` from a background thread
+/// so rendering/IPC latency never stalls the vCPU exit loop. Intermediate
+/// frames are dropped when the worker cannot keep up.
+#[cfg(target_os = "windows")]
+fn spawn_frame_forwarder(addr: String) -> std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
+    std::thread::spawn(move || {
+        let mut announced = false;
+        while let Ok((width, height, pixels)) = rx.recv() {
+            let cmd = GpuCommand::PresentFrame {
+                width,
+                height,
+                pixels,
+            };
+            if send_gpu_command(&addr, &cmd).is_ok() && !announced {
+                announced = true;
+                println!("[gpu] streaming guest frames {width}x{height} to {addr}");
+            }
+        }
+    });
+    tx
+}
 
 fn print_usage() {
     println!(
@@ -16,7 +102,12 @@ fn print_usage() {
            zubero-cli version\n\
            zubero-cli inspect-boot <path>\n\
            zubero-cli unsparse <input.simg> <output.raw>\n\
+           zubero-cli ramdisk decompress <input.img> <output.cpio>\n\
+           zubero-cli ramdisk compress <input.cpio> <output.img>\n\
+           zubero-cli ramdisk repack <input.img> <output.img>\n\
+           zubero-cli ramdisk prepare <stock-ramdisk.img> <prepared.img>\n\
            zubero-cli boot [--arch x86_64|aarch64] [--memory-mb N] [--vcpus N] [--dry-run]\n\
+             [--gpu host:port] [--spawn-gpu-worker path]\n\
            zubero-cli control <host:port> <ping|status|pause|resume|stop>",
         env!("CARGO_PKG_VERSION")
     );
@@ -85,6 +176,42 @@ fn main() {
             });
             println!("wrote {written} bytes to {output}");
         }
+        "ramdisk" => {
+            let action = args.get(1).map(String::as_str).unwrap_or("");
+            let (Some(input), Some(output)) = (args.get(2), args.get(3)) else {
+                eprintln!(
+                    "usage: zubero-cli ramdisk <decompress|compress|repack|prepare> <input> <output>"
+                );
+                std::process::exit(2);
+            };
+            let data = fs::read(input).unwrap_or_else(|e| {
+                eprintln!("failed to read {input}: {e}");
+                std::process::exit(1);
+            });
+            let result = match action {
+                "decompress" => zubero_android::decompress_lz4_legacy_ramdisk(&data),
+                "compress" => Ok(zubero_android::compress_lz4_legacy_ramdisk(&data)),
+                "repack" => zubero_android::repack_lz4_legacy_ramdisk(&data),
+                "prepare" => zubero_android::prepare_lz4_legacy_ramdisk(&data),
+                other => {
+                    eprintln!("unknown ramdisk action: {other}");
+                    std::process::exit(2);
+                }
+            };
+            let out = result.unwrap_or_else(|e| {
+                eprintln!("ramdisk {action} failed for {input}: {e}");
+                std::process::exit(1);
+            });
+            fs::write(output, &out).unwrap_or_else(|e| {
+                eprintln!("failed to write {output}: {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "ramdisk {action}: {input} ({} bytes) -> {output} ({} bytes)",
+                data.len(),
+                out.len()
+            );
+        }
         "boot" => {
             let mut cfg = VmConfig::default();
             let mut kernel_path: Option<String> = None;
@@ -93,6 +220,8 @@ fn main() {
             let mut use_bootconfig = false;
             let mut run_whpx = false;
             let mut run_seconds: u64 = 120;
+            let mut gpu_addr: Option<String> = None;
+            let mut spawn_gpu_worker_path: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -154,12 +283,24 @@ fn main() {
                     }
                     "--dry-run" => {}
                     "--run-whpx" => run_whpx = true,
+                    "--gpu" => {
+                        if let Some(a) = args.get(i + 1) {
+                            gpu_addr = Some(a.clone());
+                            i += 1;
+                        }
+                    }
+                    "--spawn-gpu-worker" => {
+                        if let Some(p) = args.get(i + 1) {
+                            spawn_gpu_worker_path = Some(p.clone());
+                            i += 1;
+                        }
+                    }
                     _ => {}
                 }
                 i += 1;
             }
             #[cfg(not(target_os = "windows"))]
-            let _ = run_seconds;
+            let _ = (run_seconds, &gpu_addr, &spawn_gpu_worker_path);
             let ram_bytes = cfg.memory_mb * 1024 * 1024;
             let mut cmdline = cfg.cmdline.clone();
             let mut vm = VmInstance::new(cfg).unwrap_or_else(|e| {
@@ -218,13 +359,52 @@ fn main() {
                             "starting kernel at {:#x} on WHPX...",
                             loaded.kernel_addr + 0x200
                         );
-                        match zubero_vmm::whpx_runner::boot_loaded_kernel(
+                        let mut worker_child: Option<std::process::Child> = None;
+                        let resolved_gpu = if let Some(addr) = gpu_addr.clone() {
+                            Some(addr)
+                        } else if let Some(path) = spawn_gpu_worker_path.as_deref() {
+                            match spawn_gpu_worker(path) {
+                                Ok((child, addr)) => {
+                                    worker_child = Some(child);
+                                    Some(addr)
+                                }
+                                Err(e) => {
+                                    eprintln!("[gpu] {e}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let gpu_tx = resolved_gpu.and_then(|addr| {
+                            if wait_for_gpu(&addr) {
+                                Some(spawn_frame_forwarder(addr))
+                            } else {
+                                eprintln!(
+                                    "[gpu] worker at {addr} is not reachable; continuing without frame streaming"
+                                );
+                                None
+                            }
+                        });
+                        let mut on_frame = |width: u32, height: u32, pixels: &[u8]| {
+                            if let Some(tx) = &gpu_tx {
+                                let _ = tx.try_send((width, height, pixels.to_vec()));
+                            }
+                        };
+                        let result = zubero_vmm::whpx_runner::boot_loaded_kernel_with_frames(
                             &mut vm,
                             loaded.kernel_addr,
                             ram_bytes as usize,
                             200_000_000,
                             run_seconds,
-                        ) {
+                            Some(&mut on_frame),
+                        );
+                        drop(gpu_tx);
+                        if let Some(mut child) = worker_child {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        match result {
                             Ok((exits, _)) => {
                                 println!("\n[WHPX stopped cleanly after {exits} exits]")
                             }

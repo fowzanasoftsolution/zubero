@@ -51,6 +51,13 @@ struct AddressBlock {
     available: bool,
 }
 
+/// Guest-issued address-space allocation event recorded for host observability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressSpaceEvent {
+    Allocated { offset: u64, size: u64 },
+    Deallocated { offset: u64 },
+}
+
 /// Register and block-allocator state of the Goldfish address-space device.
 #[derive(Debug, Clone)]
 pub struct GoldfishAddressSpace {
@@ -69,6 +76,7 @@ pub struct GoldfishAddressSpace {
     next_handle: u32,
     blocks: Vec<AddressBlock>,
     ping_info_addrs: std::collections::HashMap<u32, u64>,
+    events: Vec<AddressSpaceEvent>,
 }
 
 impl Default for GoldfishAddressSpace {
@@ -93,6 +101,7 @@ impl Default for GoldfishAddressSpace {
                 available: true,
             }],
             ping_info_addrs: std::collections::HashMap::new(),
+            events: Vec::new(),
         }
     }
 }
@@ -189,19 +198,16 @@ impl GoldfishAddressSpace {
                 self.offset_high = (offset >> 32) as u32;
                 self.size_low = aligned as u32;
                 self.size_high = (aligned >> 32) as u32;
-                if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() {
-                    eprintln!(
-                        "[goldfish-as] allocate size={size:#x} aligned={aligned:#x} offset={offset:#x}"
-                    );
-                }
+                self.events.push(AddressSpaceEvent::Allocated {
+                    offset,
+                    size: aligned,
+                });
                 0
             }
             CMD_DEALLOCATE_BLOCK => {
                 let offset = Self::merge(self.offset_low, self.offset_high);
                 if self.deallocate_block(offset) {
-                    if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() {
-                        eprintln!("[goldfish-as] deallocate offset={offset:#x}");
-                    }
+                    self.events.push(AddressSpaceEvent::Deallocated { offset });
                     0
                 } else {
                     EINVAL
@@ -232,6 +238,11 @@ impl GoldfishAddressSpace {
     /// The ping-info page guest physical address registered by `handle`, if any.
     pub fn ping_info_addr(&self, handle: u32) -> Option<u64> {
         self.ping_info_addrs.get(&handle).copied()
+    }
+
+    /// Drain guest-issued block allocation/deallocation events.
+    pub fn take_events(&mut self) -> Vec<AddressSpaceEvent> {
+        std::mem::take(&mut self.events)
     }
 
     /// Allocate a host-managed region (e.g. ASG ring or shared transfer buffer)
@@ -278,9 +289,6 @@ impl GoldfishAddressSpace {
     }
 
     fn write_reg(&mut self, offset: u64, size: usize, value: u64) {
-        if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() {
-            eprintln!("[goldfish-as] wr off={offset:#x} size={size} val={value:#x}");
-        }
         if size != 4 {
             return;
         }
@@ -308,11 +316,7 @@ impl GoldfishAddressSpace {
 
     /// MMIO read from the control register BAR.
     pub fn mmio_read(&mut self, offset: u64, size: usize) -> u64 {
-        let val = self.read_reg(offset, size);
-        if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() {
-            eprintln!("[goldfish-as] rd off={offset:#x} size={size} val={val:#x}");
-        }
-        val
+        self.read_reg(offset, size)
     }
 
     /// MMIO write to the control register BAR.

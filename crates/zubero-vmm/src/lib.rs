@@ -104,6 +104,7 @@ pub struct VmInstance {
     pub goldfish_as: goldfish::GoldfishAddressSpace,
     pub goldfish_pipe: goldfish_pipe::GoldfishPipe,
     pub asg_contexts: std::collections::HashMap<u32, asg::AsgContext>,
+    pub graphics: asg::GraphicsState,
     pub vsock: VirtioVsock,
     pub vsock_bridge: vsock_host::VsockHostBridge,
 }
@@ -259,6 +260,7 @@ impl VmInstance {
             goldfish_as: goldfish::GoldfishAddressSpace::new(),
             goldfish_pipe: goldfish_pipe::GoldfishPipe::new(),
             asg_contexts: std::collections::HashMap::new(),
+            graphics: asg::GraphicsState::new(),
             vsock: VirtioVsock::new(VSOCK_GUEST_CID),
             vsock_bridge: vsock_host::VsockHostBridge::new(),
             backend: probe.preferred_backend,
@@ -424,6 +426,16 @@ impl VmInstance {
     pub fn goldfish_as_write(&mut self, addr: u64, size: usize, value: u64) {
         let off = addr.wrapping_sub(self.goldfish_as_bar0_base());
         self.goldfish_as.mmio_write(off, size, value);
+        for event in self.goldfish_as.take_events() {
+            match event {
+                goldfish::AddressSpaceEvent::Allocated { offset, size } => {
+                    self.graphics.note_bar1_allocation(offset, size);
+                }
+                goldfish::AddressSpaceEvent::Deallocated { offset } => {
+                    self.graphics.note_bar1_deallocation(offset);
+                }
+            }
+        }
         if let Some(h) = self.goldfish_as.last_destroyed_handle(off, size, value) {
             if let Some(ctx) = self.asg_contexts.remove(&h) {
                 self.goldfish_as.deallocate_host_block(ctx.ring_offset);
@@ -459,9 +471,21 @@ impl VmInstance {
     pub fn pump_asg(&mut self) -> usize {
         let mut total = 0;
         for ctx in self.asg_contexts.values_mut() {
-            total += ctx.pump(&mut self.mem);
+            total += ctx.pump(&mut self.mem, &mut self.graphics);
         }
         total
+    }
+
+    /// Latest guest framebuffer posted through `rcFBPost` as `(width, height, RGBA8)`.
+    pub fn latest_framebuffer(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.graphics
+            .latest_frame()
+            .map(|frame| (frame.width, frame.height, frame.pixels.clone()))
+    }
+
+    /// Monotonic sequence number for the latest posted guest frame.
+    pub fn frame_sequence(&self) -> u64 {
+        self.graphics.frame_sequence()
     }
 
     /// Process a ping-info request written by the guest via the `PING`
@@ -480,15 +504,10 @@ impl VmInstance {
         let offset = u64::from_le_bytes(req[0..8].try_into().unwrap());
         let size = u64::from_le_bytes(req[8..16].try_into().unwrap());
         let metadata = u64::from_le_bytes(req[16..24].try_into().unwrap());
-        if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() {
-            eprintln!(
-                "[goldfish-as] ping handle={handle} off={offset:#x} size={size:#x} metadata={metadata}"
-            );
-        }
         // Existing ASG Graphics context handles receive ASG_* commands.
         if let Some(ctx) = self.asg_contexts.get_mut(&handle) {
             let (new_off, new_sz, new_meta) =
-                ctx.handle_ping(&mut self.mem, offset, size, metadata);
+                ctx.handle_ping(&mut self.mem, &mut self.graphics, offset, size, metadata);
             req[0..8].copy_from_slice(&new_off.to_le_bytes());
             req[8..16].copy_from_slice(&new_sz.to_le_bytes());
             req[16..24].copy_from_slice(&new_meta.to_le_bytes());
@@ -510,11 +529,6 @@ impl VmInstance {
                 let ctx = asg::AsgContext::new(handle, ring_off, buf_off);
                 ctx.init_shared_memory(&mut self.mem);
                 self.asg_contexts.insert(handle, ctx);
-                if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() {
-                    eprintln!(
-                        "[asg h={handle}] created context ring_off={ring_off:#x} buf_off={buf_off:#x}"
-                    );
-                }
             }
             req[16..24].copy_from_slice(&0u64.to_le_bytes());
             let _ = self.mem.write_bytes(paddr, &req);

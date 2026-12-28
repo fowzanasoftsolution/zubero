@@ -69,6 +69,11 @@ pub enum GpuCommand {
         rgba: [u8; 4],
     },
     GetFramebuffer,
+    PresentFrame {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
     ResourceFlush,
     Shutdown,
 }
@@ -122,6 +127,17 @@ impl GpuCommand {
                 p.extend_from_slice(rgba);
             }
             Self::GetFramebuffer => p.push(7),
+            Self::PresentFrame {
+                width,
+                height,
+                pixels,
+            } => {
+                p.push(8);
+                p.extend_from_slice(&width.to_le_bytes());
+                p.extend_from_slice(&height.to_le_bytes());
+                p.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+                p.extend_from_slice(pixels);
+            }
         }
         p
     }
@@ -164,6 +180,22 @@ impl GpuCommand {
                 })
             }
             7 => Ok(Self::GetFramebuffer),
+            8 => {
+                if src.len() < 13 {
+                    return Err(ProtoError::Truncated);
+                }
+                let width = u32::from_le_bytes(src[1..5].try_into().unwrap());
+                let height = u32::from_le_bytes(src[5..9].try_into().unwrap());
+                let plen = u32::from_le_bytes(src[9..13].try_into().unwrap()) as usize;
+                if src.len() < 13 + plen {
+                    return Err(ProtoError::Truncated);
+                }
+                Ok(Self::PresentFrame {
+                    width,
+                    height,
+                    pixels: src[13..13 + plen].to_vec(),
+                })
+            }
             other => Err(ProtoError::UnknownTag(other)),
         }
     }
@@ -488,6 +520,40 @@ mod tests {
         write_frame(&mut rbuf, &resp.encode()).unwrap();
         let rraw = read_frame(&mut Cursor::new(&rbuf)).unwrap();
         assert_eq!(ControlResponse::decode(&rraw).unwrap(), resp);
+    }
+
+    #[test]
+    fn gpu_commands_roundtrip_including_present_frame() {
+        let cmds = vec![
+            GpuCommand::Ping,
+            GpuCommand::CreateResource2d {
+                width: 64,
+                height: 32,
+            },
+            GpuCommand::WritePixel {
+                x: 1,
+                y: 2,
+                rgba: [3, 4, 5, 6],
+            },
+            GpuCommand::FillRect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+                rgba: [7, 8, 9, 10],
+            },
+            GpuCommand::GetFramebuffer,
+            GpuCommand::PresentFrame {
+                width: 2,
+                height: 1,
+                pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            GpuCommand::ResourceFlush,
+            GpuCommand::Shutdown,
+        ];
+        for cmd in cmds {
+            assert_eq!(GpuCommand::decode(&cmd.encode()).unwrap(), cmd);
+        }
     }
 
     #[test]
