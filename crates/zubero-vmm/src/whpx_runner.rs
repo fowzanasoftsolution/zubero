@@ -456,6 +456,7 @@ fn run_exit_loop(
     vm: &mut VmInstance,
     max_exits: usize,
     stream_stdout: bool,
+    break_on_hlt: bool,
     run_for: std::time::Duration,
     timer: &TimerIrqShared,
 ) -> Result<(usize, String), VmmError> {
@@ -571,6 +572,11 @@ fn run_exit_loop(
                 }
             }
             WHV_RUN_VP_EXIT_REASON_X64_HLT => {
+                // Short-lived payload smoke tests terminate by halting; do not
+                // advance RIP past their HLT into unmapped memory.
+                if break_on_hlt {
+                    break;
+                }
                 // Advance past the one-byte HLT opcode and idle briefly so periodic
                 // timer interrupts can be delivered without an exit storm.
                 let vals = part
@@ -663,6 +669,7 @@ pub fn run_long_mode_payload(
         vm,
         max_exits,
         false,
+        true,
         std::time::Duration::from_secs(15),
         &timer,
     )?;
@@ -794,6 +801,7 @@ pub fn boot_loaded_kernel(
         vm,
         max_exits,
         true,
+        false,
         std::time::Duration::from_secs(run_seconds),
         &timer,
     );
