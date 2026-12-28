@@ -3,6 +3,9 @@
 
 use std::fmt;
 
+mod ramdisk;
+pub use ramdisk::{decompress_lz4_legacy_ramdisk, is_lz4_legacy_ramdisk, LZ4_LEGACY_MAGIC};
+
 pub const BOOT_MAGIC: &[u8; 8] = b"ANDROID!";
 pub const VENDOR_BOOT_MAGIC: &[u8; 8] = b"VNDRBOOT";
 pub const SPARSE_HEADER_MAGIC: u32 = 0xED26_FF3A;
@@ -18,6 +21,7 @@ pub enum AndroidError {
     Truncated(&'static str),
     UnsupportedVersion(u32),
     InvalidChunk(u16),
+    InvalidLz4(&'static str),
     Io(String),
 }
 
@@ -28,6 +32,7 @@ impl fmt::Display for AndroidError {
             Self::Truncated(what) => write!(f, "truncated {what}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported boot header version: {v}"),
             Self::InvalidChunk(c) => write!(f, "invalid sparse chunk type: {c:#x}"),
+            Self::InvalidLz4(what) => write!(f, "invalid legacy LZ4 ramdisk: {what}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }

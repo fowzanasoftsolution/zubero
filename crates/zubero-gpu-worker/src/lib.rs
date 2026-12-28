@@ -1,6 +1,10 @@
 //! Sandboxed GPU worker library: backend selection, sandbox policy, IPC server, and 2D scanout backing.
 
+pub mod rutabaga;
+
+use std::fmt;
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use zubero_gpu_proto::{read_frame, write_frame, DisplayHandleKind, GpuCommand, GpuResponse};
 
 /// Graphics acceleration backend selected for `zubero-gpu-worker`.
@@ -14,6 +18,48 @@ pub enum GpuBackend {
     Gfxstream,
     /// Pure-Rust 2D software scanout buffer.
     Software2d,
+}
+
+impl GpuBackend {
+    /// Canonical CLI name for this backend.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Venus => "venus",
+            Self::Lavapipe => "lavapipe",
+            Self::Gfxstream => "gfxstream",
+            Self::Software2d => "software2d",
+        }
+    }
+
+    /// Parse a backend name from the command line (`software2d`, `venus`,
+    /// `lavapipe`, or `gfxstream`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "software2d" | "software" | "2d" => Some(Self::Software2d),
+            "venus" | "virgl" => Some(Self::Venus),
+            "lavapipe" | "lavapipe-vulkan" => Some(Self::Lavapipe),
+            "gfxstream" => Some(Self::Gfxstream),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for GpuBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for GpuBackend {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or_else(|| {
+            format!(
+                "unknown GPU backend '{value}' (expected software2d, venus, lavapipe, or gfxstream)"
+            )
+        })
+    }
 }
 
 /// Platform sandboxing strategy applied to the worker subprocess.
@@ -112,20 +158,56 @@ impl ScanoutFramebuffer {
 /// Stateful IPC server processing `GpuCommand` frames against a `ScanoutFramebuffer`.
 #[derive(Debug)]
 pub struct GpuWorkerServer {
+    /// Active backend serving commands. Falls back to `Software2d` when native
+    /// `rutabaga_gfx` initialization fails.
     pub backend: GpuBackend,
     pub sandbox: SandboxPolicy,
     pub framebuffer: ScanoutFramebuffer,
     pub running: bool,
+    /// Initialized native `rutabaga_gfx` instance when a native backend is active.
+    pub rutabaga: Option<rutabaga::RutabagaRuntime>,
+    /// Reason the requested native backend fell back to `Software2d`, if any.
+    pub backend_fallback: Option<String>,
 }
 
 impl GpuWorkerServer {
+    /// Create a server for `backend`, attempting to initialize the native
+    /// `rutabaga_gfx` runtime for native backends and falling back to
+    /// `Software2d` when the library or Vulkan driver is unavailable.
     pub fn new(backend: GpuBackend) -> Self {
+        Self::with_rutabaga_library(backend, None)
+    }
+
+    /// Like [`GpuWorkerServer::new`], with an explicit `rutabaga_gfx_ffi`
+    /// shared library path (mostly useful for tests and deployment layouts).
+    pub fn with_rutabaga_library(backend: GpuBackend, library_path: Option<&Path>) -> Self {
+        let mut active_backend = backend;
+        let mut runtime = None;
+        let mut fallback = None;
+        if backend != GpuBackend::Software2d {
+            match rutabaga::RutabagaRuntime::initialize(backend, library_path) {
+                Ok(initialized) => runtime = Some(initialized),
+                Err(err) => {
+                    fallback = Some(format!(
+                        "requested backend {backend} unavailable, falling back to software2d: {err}"
+                    ));
+                    active_backend = GpuBackend::Software2d;
+                }
+            }
+        }
         Self {
-            backend,
+            backend: active_backend,
             sandbox: SandboxPolicy::for_current_os(),
             framebuffer: ScanoutFramebuffer::new(16, 16),
             running: true,
+            rutabaga: runtime,
+            backend_fallback: fallback,
         }
+    }
+
+    /// Whether the native `rutabaga_gfx` runtime is active.
+    pub fn has_native_runtime(&self) -> bool {
+        self.rutabaga.is_some()
     }
 
     pub fn handle_command(&mut self, cmd: GpuCommand) -> GpuResponse {
@@ -306,5 +388,36 @@ mod tests {
     fn host_defaults_are_well_defined() {
         let _ = SandboxPolicy::for_current_os();
         let _ = preferred_display_handle();
+    }
+
+    #[test]
+    fn backend_names_parse_and_display() {
+        assert_eq!(
+            GpuBackend::parse("software2d"),
+            Some(GpuBackend::Software2d)
+        );
+        assert_eq!(GpuBackend::parse("Software"), Some(GpuBackend::Software2d));
+        assert_eq!(GpuBackend::parse("venus"), Some(GpuBackend::Venus));
+        assert_eq!(GpuBackend::parse("lavapipe"), Some(GpuBackend::Lavapipe));
+        assert_eq!(GpuBackend::parse("gfxstream"), Some(GpuBackend::Gfxstream));
+        assert_eq!(GpuBackend::parse("metal"), None);
+        assert_eq!("venus".parse::<GpuBackend>().unwrap(), GpuBackend::Venus);
+        assert!("metal".parse::<GpuBackend>().is_err());
+        assert_eq!(GpuBackend::Lavapipe.to_string(), "lavapipe");
+    }
+
+    #[test]
+    fn missing_native_library_falls_back_to_software2d() {
+        let missing = Path::new("zubero-definitely-missing-rutabaga-library-xyz");
+        let server = GpuWorkerServer::with_rutabaga_library(GpuBackend::Venus, Some(missing));
+        assert_eq!(server.backend, GpuBackend::Software2d);
+        assert!(!server.has_native_runtime());
+        assert!(server.rutabaga.is_none());
+        let reason = server.backend_fallback.as_deref().unwrap_or_default();
+        assert!(reason.contains("venus"), "unexpected reason: {reason}");
+        assert!(
+            reason.contains("zubero-definitely-missing"),
+            "unexpected reason: {reason}"
+        );
     }
 }

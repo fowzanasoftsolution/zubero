@@ -126,6 +126,21 @@ type FnWhvRequestInterrupt = unsafe extern "system" fn(
 ) -> HResult;
 type FnWhvCancelRunVirtualProcessor =
     unsafe extern "system" fn(partition: WhvPartitionHandle, vp_index: u32, flags: u32) -> HResult;
+type FnWhvTranslateGva = unsafe extern "system" fn(
+    partition: WhvPartitionHandle,
+    vp_index: u32,
+    gva: u64,
+    translate_flags: u32,
+    result: *mut WhvTranslateGvaResult,
+    gpa: *mut u64,
+) -> HResult;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WhvTranslateGvaResult {
+    pub result_code: i32,
+    pub reserved: u32,
+}
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +250,7 @@ struct WhpxApi {
     run_vp: FnWhvRunVirtualProcessor,
     request_interrupt: Option<FnWhvRequestInterrupt>,
     cancel_vp: Option<FnWhvCancelRunVirtualProcessor>,
+    translate_gva: Option<FnWhvTranslateGva>,
 }
 
 unsafe fn sym<T: Copy>(module: HModule, name: &'static [u8]) -> Result<T, HvError> {
@@ -268,6 +284,7 @@ impl WhpxApi {
                 run_vp: sym(module, b"WHvRunVirtualProcessor\0")?,
                 request_interrupt: sym(module, b"WHvRequestInterrupt\0").ok(),
                 cancel_vp: sym(module, b"WHvCancelRunVirtualProcessor\0").ok(),
+                translate_gva: sym(module, b"WHvTranslateGva\0").ok(),
             })
         }
     }
@@ -414,6 +431,29 @@ impl WhpxPartition {
             )));
         }
         Ok(values)
+    }
+
+    /// Translate a guest virtual address using the current vCPU page tables.
+    /// Returns `None` if the WHPX API is unavailable or translation fails.
+    pub fn translate_gva(&self, vp_index: u32, gva: u64, flags: u32) -> Option<u64> {
+        let f = self.api.translate_gva?;
+        let mut result = WhvTranslateGvaResult::default();
+        let mut gpa = 0u64;
+        let hr = unsafe {
+            (f)(
+                self.handle,
+                vp_index,
+                gva,
+                flags,
+                &mut result as *mut WhvTranslateGvaResult,
+                &mut gpa as *mut u64,
+            )
+        };
+        if hr >= 0 && result.result_code == 0 {
+            Some(gpa)
+        } else {
+            None
+        }
     }
 
     /// Set one or more vCPU registers.

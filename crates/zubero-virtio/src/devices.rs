@@ -336,6 +336,174 @@ impl VsockHeader {
     }
 }
 
+/// VirtIO vsock packet types (`virtio_vsock_hdr.type`).
+pub const VIRTIO_VSOCK_TYPE_STREAM: u16 = 1;
+/// VirtIO vsock stream operations (`virtio_vsock_hdr.op`).
+pub const VIRTIO_VSOCK_OP_INVALID: u16 = 0;
+pub const VIRTIO_VSOCK_OP_REQUEST: u16 = 1;
+pub const VIRTIO_VSOCK_OP_RESPONSE: u16 = 2;
+pub const VIRTIO_VSOCK_OP_RST: u16 = 3;
+pub const VIRTIO_VSOCK_OP_SHUTDOWN: u16 = 4;
+pub const VIRTIO_VSOCK_OP_RW: u16 = 5;
+pub const VIRTIO_VSOCK_OP_CREDIT_UPDATE: u16 = 6;
+pub const VIRTIO_VSOCK_OP_CREDIT_REQUEST: u16 = 7;
+/// Well-known vsock CIDs: host is 2, first guest is 3.
+pub const VSOCK_HOST_CID: u64 = 2;
+pub const VSOCK_GUEST_CID: u64 = 3;
+/// Default host-side port exposed by the ADB bridge.
+pub const VSOCK_ADB_PORT: u32 = 5555;
+
+/// Complete VirtIO vsock packet: 44-byte header plus payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VsockPacket {
+    pub header: VsockHeader,
+    pub payload: Vec<u8>,
+}
+
+impl VsockPacket {
+    pub fn new(mut header: VsockHeader, payload: Vec<u8>) -> Self {
+        header.len = payload.len() as u32;
+        Self { header, payload }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VsockHeader::SIZE + self.payload.len());
+        let mut header = self.header;
+        header.len = self.payload.len() as u32;
+        out.extend_from_slice(&header.to_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    /// Parse one packet from the start of `data`, returning it and bytes consumed.
+    pub fn parse(data: &[u8]) -> Option<(Self, usize)> {
+        let header = VsockHeader::from_bytes(data)?;
+        let data_len = header.len as usize;
+        if data.len() < VsockHeader::SIZE + data_len {
+            return None;
+        }
+        let payload = data[VsockHeader::SIZE..VsockHeader::SIZE + data_len].to_vec();
+        Some((Self { header, payload }, VsockHeader::SIZE + data_len))
+    }
+}
+
+/// VirtIO vsock transport state: guest->host TX packets and host->guest RX queue.
+#[derive(Debug, Clone)]
+pub struct VirtioVsock {
+    pub guest_cid: u64,
+    /// Encoded packets awaiting a guest RX descriptor.
+    pub rx_pending: VecDeque<Vec<u8>>,
+    /// Packets received from the guest TX queue, awaiting host-side handling.
+    pub tx_packets: VecDeque<VsockPacket>,
+    /// Buffered credit accounting advertised to the guest.
+    pub host_buf_alloc: u32,
+    pub host_fwd_cnt: u32,
+}
+
+impl Default for VirtioVsock {
+    fn default() -> Self {
+        Self::new(VSOCK_GUEST_CID)
+    }
+}
+
+impl VirtioVsock {
+    pub fn new(guest_cid: u64) -> Self {
+        Self {
+            guest_cid,
+            rx_pending: VecDeque::new(),
+            tx_packets: VecDeque::new(),
+            host_buf_alloc: 256 * 1024,
+            host_fwd_cnt: 0,
+        }
+    }
+
+    /// `virtio_vsock_config.guest_cid` in little-endian bytes.
+    pub fn config_bytes(&self) -> [u8; 8] {
+        self.guest_cid.to_le_bytes()
+    }
+
+    /// Enqueue a packet to be delivered to the guest via the RX queue.
+    /// Per-connection credit fields (`buf_alloc`/`fwd_cnt`) come from the caller.
+    pub fn put_rx_packet(&mut self, header: VsockHeader, payload: Vec<u8>) {
+        let pkt = VsockPacket::new(header, payload);
+        self.rx_pending.push_back(pkt.encode());
+    }
+
+    /// Consume available guest TX descriptor chains, parsing one or more packets per chain.
+    pub fn process_tx_queue(
+        &mut self,
+        queue: &mut SplitVirtqueue,
+        mem: &GuestMemoryMap,
+    ) -> Result<usize, VirtqError> {
+        let mut completed = 0;
+        while let Some(chain) = queue.pop_avail(mem)? {
+            let mut raw = Vec::new();
+            for desc in &chain.descriptors {
+                if desc.is_write_only() {
+                    continue;
+                }
+                let mut buf = vec![0u8; desc.len as usize];
+                mem.read_bytes(desc.addr, &mut buf)?;
+                raw.extend_from_slice(&buf);
+            }
+            let mut offset = 0usize;
+            while offset + VsockHeader::SIZE <= raw.len() {
+                match VsockPacket::parse(&raw[offset..]) {
+                    Some((pkt, used)) => {
+                        self.tx_packets.push_back(pkt);
+                        offset += used;
+                    }
+                    None => break,
+                }
+            }
+            queue.push_used(mem, chain.head_index, 0)?;
+            completed += 1;
+        }
+        Ok(completed)
+    }
+
+    /// Deliver queued host->guest packets into guest RX descriptor chains.
+    pub fn process_rx_queue(
+        &mut self,
+        queue: &mut SplitVirtqueue,
+        mem: &GuestMemoryMap,
+    ) -> Result<usize, VirtqError> {
+        let mut delivered = 0;
+        while !self.rx_pending.is_empty() {
+            let Some(chain) = queue.pop_avail(mem)? else {
+                break;
+            };
+            let pkt = self.rx_pending.front().cloned().unwrap_or_default();
+            let capacity: usize = chain
+                .descriptors
+                .iter()
+                .filter(|d| d.is_write_only())
+                .map(|d| d.len as usize)
+                .sum();
+            if capacity < pkt.len() {
+                // Guest buffer too small for this packet: return it as zero-length
+                // and keep the packet queued for the next descriptor.
+                queue.push_used(mem, chain.head_index, 0)?;
+                continue;
+            }
+            let mut written = 0usize;
+            for desc in &chain.descriptors {
+                if !desc.is_write_only() || written >= pkt.len() {
+                    continue;
+                }
+                let n = (pkt.len() - written).min(desc.len as usize);
+                mem.write_bytes(desc.addr, &pkt[written..written + n])?;
+                written += n;
+            }
+            self.rx_pending.pop_front();
+            self.host_fwd_cnt = self.host_fwd_cnt.wrapping_add(written as u32);
+            queue.push_used(mem, chain.head_index, written as u32)?;
+            delivered += 1;
+        }
+        Ok(delivered)
+    }
+}
+
 /// VirtIO input event (matching Linux `struct input_event` wire format).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputEvent {

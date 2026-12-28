@@ -1,10 +1,14 @@
 //! Core pure-Rust VMM orchestrator for Zubero.
 
+pub mod asg;
+pub mod goldfish;
+pub mod goldfish_pipe;
 pub mod ioapic;
 pub mod loader;
 pub mod pci;
 pub mod pit;
 pub mod serial;
+pub mod vsock_host;
 #[cfg(target_os = "windows")]
 pub mod whpx_runner;
 
@@ -21,7 +25,8 @@ use zubero_hv::{probe_host, HypervisorKind, VcpuExit, X86Vcpu};
 use zubero_mem::{GuestMemoryMap, GuestRegion, MemError, PAGE_SIZE};
 use zubero_virtio::bus::MmioBus;
 use zubero_virtio::devices::{
-    CowBlockDevice, VirtioBalloon, VirtioConsole, VirtioNet, SECTOR_SIZE,
+    CowBlockDevice, VirtioBalloon, VirtioConsole, VirtioNet, VirtioVsock, SECTOR_SIZE,
+    VSOCK_GUEST_CID,
 };
 use zubero_virtio::queue::SplitVirtqueue;
 use zubero_virtio::{device_id, VirtioMmioTransport};
@@ -96,6 +101,11 @@ pub struct VmInstance {
     pub input_events: Vec<(u16, u16, i32)>,
     pub mmio_bus: MmioBus,
     pub pci: PciHost,
+    pub goldfish_as: goldfish::GoldfishAddressSpace,
+    pub goldfish_pipe: goldfish_pipe::GoldfishPipe,
+    pub asg_contexts: std::collections::HashMap<u32, asg::AsgContext>,
+    pub vsock: VirtioVsock,
+    pub vsock_bridge: vsock_host::VsockHostBridge,
 }
 
 impl VmInstance {
@@ -111,6 +121,15 @@ impl VmInstance {
             GuestArch::Aarch64 => aarch64::layout::RAM_BASE,
         };
         mem.add_region(GuestRegion::new(base, ram_bytes as usize, true)?)?;
+        if matches!(config.arch, GuestArch::X86_64) {
+            // Backing RAM for the Goldfish address-space BAR1 area, placed in the
+            // 32-bit PCI MMIO hole (not advertised in E820).
+            mem.add_region(GuestRegion::new(
+                goldfish::GOLDFISH_AS_AREA_BASE,
+                goldfish::GOLDFISH_AS_AREA_SIZE as usize,
+                false,
+            )?)?;
+        }
 
         match config.arch {
             GuestArch::X86_64 => {
@@ -162,6 +181,12 @@ impl VmInstance {
             mmio_bus.register_pci(base, pci::VIRTIO_PCI_BAR_SIZE as u64, irq, transport);
             pci.add_device(dev, slot_index, irq, device_id, 0x100, base as u32);
         };
+        let mut vsock_transport = VirtioMmioTransport::with_queues(
+            device_id::VSOCK,
+            zubero_virtio::VIRTIO_F_VERSION_1,
+            3,
+        );
+        vsock_transport.set_config(&VSOCK_GUEST_CID.to_le_bytes());
         register_pci(
             &mut mmio_bus,
             &mut pci,
@@ -169,7 +194,11 @@ impl VmInstance {
             0xD000_0000,
             10,
             device_id::CONSOLE,
-            VirtioMmioTransport::new(device_id::CONSOLE, zubero_virtio::VIRTIO_F_VERSION_1),
+            VirtioMmioTransport::with_queues(
+                device_id::CONSOLE,
+                zubero_virtio::VIRTIO_F_VERSION_1,
+                2,
+            ),
         );
         register_pci(
             &mut mmio_bus,
@@ -178,7 +207,7 @@ impl VmInstance {
             0xD000_4000,
             11,
             device_id::VSOCK,
-            VirtioMmioTransport::new(device_id::VSOCK, zubero_virtio::VIRTIO_F_VERSION_1),
+            vsock_transport,
         );
         register_pci(
             &mut mmio_bus,
@@ -187,7 +216,11 @@ impl VmInstance {
             0xD000_8000,
             12,
             device_id::INPUT,
-            VirtioMmioTransport::new(device_id::INPUT, zubero_virtio::VIRTIO_F_VERSION_1),
+            VirtioMmioTransport::with_queues(
+                device_id::INPUT,
+                zubero_virtio::VIRTIO_F_VERSION_1,
+                2,
+            ),
         );
         register_pci(
             &mut mmio_bus,
@@ -196,7 +229,18 @@ impl VmInstance {
             0xD000_C000,
             13,
             device_id::BALLOON,
-            VirtioMmioTransport::new(device_id::BALLOON, zubero_virtio::VIRTIO_F_VERSION_1),
+            VirtioMmioTransport::with_queues(
+                device_id::BALLOON,
+                zubero_virtio::VIRTIO_F_VERSION_1,
+                5,
+            ),
+        );
+        pci.add_goldfish_address_space(
+            goldfish::GOLDFISH_AS_PCI_DEV,
+            goldfish::GOLDFISH_AS_BAR0_BASE,
+            goldfish::GOLDFISH_AS_BAR0_SIZE,
+            goldfish::GOLDFISH_AS_AREA_BASE as u32,
+            goldfish::GOLDFISH_AS_AREA_SIZE as u32,
         );
 
         let probe = probe_host();
@@ -212,6 +256,11 @@ impl VmInstance {
             input_events: Vec::new(),
             mmio_bus,
             pci,
+            goldfish_as: goldfish::GoldfishAddressSpace::new(),
+            goldfish_pipe: goldfish_pipe::GoldfishPipe::new(),
+            asg_contexts: std::collections::HashMap::new(),
+            vsock: VirtioVsock::new(VSOCK_GUEST_CID),
+            vsock_bridge: vsock_host::VsockHostBridge::new(),
             backend: probe.preferred_backend,
             running: true,
             paused: false,
@@ -353,6 +402,132 @@ impl VmInstance {
         }
     }
 
+    fn goldfish_as_bar0_base(&self) -> u64 {
+        self.pci
+            .device_bar0(goldfish::GOLDFISH_AS_PCI_DEV)
+            .unwrap_or(goldfish::GOLDFISH_AS_BAR0_BASE) as u64
+    }
+
+    /// True when `addr` falls in the Goldfish address-space control BAR.
+    pub fn goldfish_as_contains(&self, addr: u64) -> bool {
+        let base = self.goldfish_as_bar0_base();
+        addr >= base && addr < base + goldfish::GOLDFISH_AS_BAR0_SIZE as u64
+    }
+
+    /// MMIO read from the Goldfish address-space control BAR.
+    pub fn goldfish_as_read(&mut self, addr: u64, size: usize) -> u64 {
+        let off = addr.wrapping_sub(self.goldfish_as_bar0_base());
+        self.goldfish_as.mmio_read(off, size)
+    }
+
+    /// MMIO write to the Goldfish address-space control BAR.
+    pub fn goldfish_as_write(&mut self, addr: u64, size: usize, value: u64) {
+        let off = addr.wrapping_sub(self.goldfish_as_bar0_base());
+        self.goldfish_as.mmio_write(off, size, value);
+        if let Some(h) = self.goldfish_as.last_destroyed_handle(off, size, value) {
+            if let Some(ctx) = self.asg_contexts.remove(&h) {
+                self.goldfish_as.deallocate_host_block(ctx.ring_offset);
+                self.goldfish_as.deallocate_host_block(ctx.buf_offset);
+            }
+        }
+        if goldfish::GoldfishAddressSpace::is_ping_write(off, size) {
+            self.handle_goldfish_as_ping(value as u32);
+        }
+    }
+
+    /// True when `addr` falls in the Goldfish Pipe v2 MMIO window.
+    pub fn goldfish_pipe_contains(&self, addr: u64) -> bool {
+        (goldfish_pipe::GOLDFISH_PIPE_BASE
+            ..goldfish_pipe::GOLDFISH_PIPE_BASE + goldfish_pipe::GOLDFISH_PIPE_SIZE)
+            .contains(&addr)
+    }
+
+    /// MMIO read from the Goldfish Pipe v2 device.
+    pub fn goldfish_pipe_read(&mut self, addr: u64, size: usize) -> u64 {
+        let off = addr.wrapping_sub(goldfish_pipe::GOLDFISH_PIPE_BASE);
+        self.goldfish_pipe.mmio_read(off, size)
+    }
+
+    /// MMIO write to the Goldfish Pipe v2 device.
+    pub fn goldfish_pipe_write(&mut self, addr: u64, size: usize, value: u64) {
+        let off = addr.wrapping_sub(goldfish_pipe::GOLDFISH_PIPE_BASE);
+        self.goldfish_pipe
+            .mmio_write(off, size, value, &mut self.mem);
+    }
+
+    /// Pump all active ASG graphics contexts for pending ring descriptors.
+    pub fn pump_asg(&mut self) -> usize {
+        let mut total = 0;
+        for ctx in self.asg_contexts.values_mut() {
+            total += ctx.pump(&mut self.mem);
+        }
+        total
+    }
+
+    /// Process a ping-info request written by the guest via the `PING`
+    /// register. Subdevice-type pings create ASG graphics contexts (type 0)
+    /// or echo their metadata unchanged; ASG handles process `ASG_*` commands;
+    /// host memory allocator allocate/unallocate commands clear `metadata` to
+    /// 0 on success.
+    fn handle_goldfish_as_ping(&mut self, handle: u32) {
+        let Some(paddr) = self.goldfish_as.ping_info_addr(handle) else {
+            return;
+        };
+        let mut req = [0u8; 40];
+        if self.mem.read_bytes(paddr, &mut req).is_err() {
+            return;
+        }
+        let offset = u64::from_le_bytes(req[0..8].try_into().unwrap());
+        let size = u64::from_le_bytes(req[8..16].try_into().unwrap());
+        let metadata = u64::from_le_bytes(req[16..24].try_into().unwrap());
+        if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() {
+            eprintln!(
+                "[goldfish-as] ping handle={handle} off={offset:#x} size={size:#x} metadata={metadata}"
+            );
+        }
+        // Existing ASG Graphics context handles receive ASG_* commands.
+        if let Some(ctx) = self.asg_contexts.get_mut(&handle) {
+            let (new_off, new_sz, new_meta) =
+                ctx.handle_ping(&mut self.mem, offset, size, metadata);
+            req[0..8].copy_from_slice(&new_off.to_le_bytes());
+            req[8..16].copy_from_slice(&new_sz.to_le_bytes());
+            req[16..24].copy_from_slice(&new_meta.to_le_bytes());
+            let _ = self.mem.write_bytes(paddr, &req);
+            return;
+        }
+        // Subdevice-type ping for AddressSpaceDeviceType::Graphics (0).
+        // The Linux driver adds `phys_start` (`GOLDFISH_AS_AREA_BASE`) to `offset`
+        // before triggering the ping.
+        if (offset == 0 || offset == goldfish::GOLDFISH_AS_AREA_BASE)
+            && size == 0
+            && metadata == asg::SUBDEVICE_GRAPHICS
+        {
+            if let (Some(ring_off), Some(buf_off)) = (
+                self.goldfish_as
+                    .allocate_host_block(asg::ASG_RING_STORAGE_SIZE),
+                self.goldfish_as.allocate_host_block(asg::ASG_BUFFER_SIZE),
+            ) {
+                let ctx = asg::AsgContext::new(handle, ring_off, buf_off);
+                ctx.init_shared_memory(&mut self.mem);
+                self.asg_contexts.insert(handle, ctx);
+                if std::env::var_os("ZUBERO_GFX_DEBUG").is_some() {
+                    eprintln!(
+                        "[asg h={handle}] created context ring_off={ring_off:#x} buf_off={buf_off:#x}"
+                    );
+                }
+            }
+            req[16..24].copy_from_slice(&0u64.to_le_bytes());
+            let _ = self.mem.write_bytes(paddr, &req);
+            return;
+        }
+        // HOST_MEMORY_ALLOCATOR_COMMAND_ALLOCATE_ID (1) / UNALLOCATE_ID (2).
+        // Subdevice-type pings have offset==0 && size==0 (e.g. metadata 5/6).
+        if (metadata == 1 || metadata == 2) && (offset != 0 || size != 0) {
+            req[16..24].copy_from_slice(&0u64.to_le_bytes());
+            let _ = self.mem.write_bytes(paddr, &req);
+        }
+    }
+
     /// Dispatch any pending VirtIO `QueueNotify` on the slot covering `addr`,
     /// reusing the slot's persistent `SplitVirtqueue` state across requests.
     /// Returns `(completed_count, irq_pin_to_assert)`.
@@ -415,38 +590,82 @@ impl VmInstance {
                         .map_err(|e| VmmError::Io(e.to_string()))?
                 }
             }
-            device_id::CONSOLE => self
-                .console
-                .process_tx_queue(&mut q, &self.mem)
-                .map_err(|e| VmmError::Io(e.to_string()))?,
-            device_id::INPUT => {
-                let mut delivered = 0usize;
-                while !self.input_events.is_empty() {
-                    let Some(chain) = q
+            // VirtIO console: queue 0 is port0 RX (device -> guest); queue 1 is TX.
+            device_id::CONSOLE => match qidx {
+                0 => 0,
+                _ => self
+                    .console
+                    .process_tx_queue(&mut q, &self.mem)
+                    .map_err(|e| VmmError::Io(e.to_string()))?,
+            },
+            device_id::VSOCK => match qidx {
+                // VirtIO vsock queue layout: 0 = RX, 1 = TX, 2 = event.
+                0 => self
+                    .vsock
+                    .process_rx_queue(&mut q, &self.mem)
+                    .map_err(|e| VmmError::Io(e.to_string()))?,
+                1 => self
+                    .vsock
+                    .process_tx_queue(&mut q, &self.mem)
+                    .map_err(|e| VmmError::Io(e.to_string()))?,
+                2 => {
+                    let mut completed = 0usize;
+                    while let Some(chain) = q
                         .pop_avail(&self.mem)
                         .map_err(|e| VmmError::Io(e.to_string()))?
-                    else {
-                        break;
-                    };
-                    if let Some(desc) = chain.descriptors.first() {
-                        if desc.is_write_only() && desc.len >= 8 {
-                            let (t, c, v) = self.input_events.remove(0);
-                            let mut buf = [0u8; 8];
-                            buf[0..2].copy_from_slice(&t.to_le_bytes());
-                            buf[2..4].copy_from_slice(&c.to_le_bytes());
-                            buf[4..8].copy_from_slice(&v.to_le_bytes());
-                            self.mem.write_bytes(desc.addr, &buf)?;
-                            q.push_used(&self.mem, chain.head_index, 8)
-                                .map_err(|e| VmmError::Io(e.to_string()))?;
-                            delivered += 1;
-                            continue;
-                        }
+                    {
+                        q.push_used(&self.mem, chain.head_index, 0)
+                            .map_err(|e| VmmError::Io(e.to_string()))?;
+                        completed += 1;
                     }
-                    q.push_used(&self.mem, chain.head_index, 0)
-                        .map_err(|e| VmmError::Io(e.to_string()))?;
+                    completed
                 }
-                delivered
-            }
+                _ => 0,
+            },
+            // VirtIO input: queue 0 is the event queue (host -> guest), queue 1
+            // is the status queue (guest -> host).
+            device_id::INPUT => match qidx {
+                0 => {
+                    let mut delivered = 0usize;
+                    while !self.input_events.is_empty() {
+                        let Some(chain) = q
+                            .pop_avail(&self.mem)
+                            .map_err(|e| VmmError::Io(e.to_string()))?
+                        else {
+                            break;
+                        };
+                        if let Some(desc) = chain.descriptors.first() {
+                            if desc.is_write_only() && desc.len >= 8 {
+                                let (t, c, v) = self.input_events.remove(0);
+                                let mut buf = [0u8; 8];
+                                buf[0..2].copy_from_slice(&t.to_le_bytes());
+                                buf[2..4].copy_from_slice(&c.to_le_bytes());
+                                buf[4..8].copy_from_slice(&v.to_le_bytes());
+                                self.mem.write_bytes(desc.addr, &buf)?;
+                                q.push_used(&self.mem, chain.head_index, 8)
+                                    .map_err(|e| VmmError::Io(e.to_string()))?;
+                                delivered += 1;
+                                continue;
+                            }
+                        }
+                        q.push_used(&self.mem, chain.head_index, 0)
+                            .map_err(|e| VmmError::Io(e.to_string()))?;
+                    }
+                    delivered
+                }
+                _ => {
+                    let mut completed = 0usize;
+                    while let Some(chain) = q
+                        .pop_avail(&self.mem)
+                        .map_err(|e| VmmError::Io(e.to_string()))?
+                    {
+                        q.push_used(&self.mem, chain.head_index, 0)
+                            .map_err(|e| VmmError::Io(e.to_string()))?;
+                        completed += 1;
+                    }
+                    completed
+                }
+            },
             _ => 0,
         };
         let raise_irq = if let Some(slot) = self.mmio_bus.find_slot_mut(addr) {
@@ -464,6 +683,76 @@ impl VmInstance {
             None
         };
         Ok((done, raise_irq))
+    }
+
+    /// Pump the host-side vsock TCP bridge and deliver any queued host->guest
+    /// packets into the guest RX virtqueue. Returns the IRQ to inject if at
+    /// least one packet was delivered.
+    pub fn pump_vsock_host(&mut self) -> Result<Option<u32>, VmmError> {
+        self.vsock_bridge.pump(&mut self.vsock);
+        if self.vsock.rx_pending.is_empty() {
+            return Ok(None);
+        }
+        let slot_idx = self
+            .mmio_bus
+            .slots()
+            .iter()
+            .position(|s| s.transport.device_id == device_id::VSOCK);
+        let Some(slot_idx) = slot_idx else {
+            return Ok(None);
+        };
+        let VmInstance {
+            mmio_bus,
+            vsock,
+            mem,
+            ..
+        } = self;
+        let slot = &mut mmio_bus.slots_mut()[slot_idx];
+        if slot.transport.status == 0 {
+            return Ok(None);
+        }
+        let Some(qcfg) = slot.transport.queues.first().cloned() else {
+            return Ok(None);
+        };
+        if !qcfg.ready {
+            return Ok(None);
+        }
+        let qsize = qcfg.queue_num as u16;
+        if qsize == 0 || !qsize.is_power_of_two() {
+            return Ok(None);
+        }
+        if slot.active_queues.is_empty() {
+            slot.active_queues.resize(1, None);
+        }
+        let mut q = match slot.active_queues[0].take() {
+            Some(existing)
+                if existing.size == qsize
+                    && existing.desc_table == qcfg.desc
+                    && existing.avail_ring == qcfg.avail
+                    && existing.used_ring == qcfg.used =>
+            {
+                existing
+            }
+            _ => {
+                let mut fresh =
+                    SplitVirtqueue::new(qsize).map_err(|e| VmmError::Io(e.to_string()))?;
+                fresh.desc_table = qcfg.desc;
+                fresh.avail_ring = qcfg.avail;
+                fresh.used_ring = qcfg.used;
+                fresh.ready = true;
+                fresh
+            }
+        };
+        let delivered = vsock
+            .process_rx_queue(&mut q, mem)
+            .map_err(|e| VmmError::Io(e.to_string()))?;
+        slot.active_queues[0] = Some(q);
+        if delivered > 0 {
+            slot.transport.raise_used_irq();
+            Ok(Some(slot.irq))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Serve control IPC connections continuously until `ControlRequest::Stop` is received.
@@ -873,7 +1162,11 @@ mod tests {
             con_base,
             0x200,
             10,
-            VirtioMmioTransport::new(device_id::CONSOLE, zubero_virtio::VIRTIO_F_VERSION_1),
+            VirtioMmioTransport::with_queues(
+                device_id::CONSOLE,
+                zubero_virtio::VIRTIO_F_VERSION_1,
+                2,
+            ),
         );
         let desc = 0x1_0000u64;
         let avail = 0x1_1000u64;
@@ -892,6 +1185,10 @@ mod tests {
                 VcpuExit::MmioWrite {
                     addr: con_base + 0x70,
                     data: 0x0Fu32.to_le_bytes().to_vec(),
+                },
+                VcpuExit::MmioWrite {
+                    addr: con_base + 0x30,
+                    data: 1u32.to_le_bytes().to_vec(),
                 },
                 VcpuExit::MmioWrite {
                     addr: con_base + 0x38,
@@ -915,7 +1212,7 @@ mod tests {
                 },
                 VcpuExit::MmioWrite {
                     addr: con_base + 0x50,
-                    data: 0u32.to_le_bytes().to_vec(),
+                    data: 1u32.to_le_bytes().to_vec(),
                 },
                 VcpuExit::Hlt,
             ],

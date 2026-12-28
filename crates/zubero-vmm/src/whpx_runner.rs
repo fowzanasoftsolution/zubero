@@ -187,10 +187,34 @@ fn try_emulate_mmio(
 ) -> Result<bool, VmmError> {
     let is_ioapic = (IOAPIC_BASE..IOAPIC_END).contains(&gpa);
     let is_virtio = vm.mmio_bus.contains(gpa);
-    if !is_ioapic && !is_virtio {
+    let is_goldfish_as = vm.goldfish_as_contains(gpa);
+    let is_goldfish_pipe = vm.goldfish_pipe_contains(gpa);
+    if !is_ioapic && !is_virtio && !is_goldfish_as && !is_goldfish_pipe {
         return Ok(false);
     }
-    let bytes = exit.memory_access_instr();
+    // Some WHPX memory exits report zero instruction bytes. Fall back to
+    // fetching the instruction through the guest's current page tables.
+    let instr_storage;
+    let bytes: &[u8] = if exit.memory_access_instr().is_empty() {
+        let mut buf = [0u8; 16];
+        let mut got = 0usize;
+        while got < buf.len() {
+            let gva = exit.rip().wrapping_add(got as u64);
+            let Some(gpa) = part.translate_gva(0, gva, 1) else {
+                break;
+            };
+            let page_rem = 0x1000 - (gva & 0xfff) as usize;
+            let chunk = (buf.len() - got).min(page_rem);
+            if vm.mem.read_bytes(gpa, &mut buf[got..got + chunk]).is_err() {
+                break;
+            }
+            got += chunk;
+        }
+        instr_storage = buf;
+        &instr_storage[..got]
+    } else {
+        exit.memory_access_instr()
+    };
     let mut pos = 0usize;
     let mut has_66 = false;
     let mut has_67 = false;
@@ -343,32 +367,17 @@ fn try_emulate_mmio(
             }
             vm.ioapic.write(gpa, value as u32);
             sync_timer_irq(vm, timer);
+        } else if is_goldfish_as {
+            vm.goldfish_as_write(gpa, mem_size, value);
+        } else if is_goldfish_pipe {
+            vm.goldfish_pipe_write(gpa, mem_size, value);
         } else if vm.mmio_bus.write_sized(gpa, mem_size, value) {
             let (done, irq_opt) = vm.dispatch_mmio_notify(gpa)?;
             if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
                 eprintln!("[notify] gpa={gpa:#x} done={done} irq={irq_opt:?} sel={:#x} redir14={:08x}/{:08x}", vm.ioapic.reg_sel, vm.ioapic.redir[28], vm.ioapic.redir[29]);
             }
             if let Some(irq) = irq_opt {
-                let redir_idx = (irq as usize) * 2;
-                if redir_idx + 1 < vm.ioapic.redir.len() {
-                    let entry = vm.ioapic.redir[redir_idx];
-                    let masked = (entry & (1 << 16)) != 0;
-                    let vector = entry & 0xFF;
-                    let dest = (vm.ioapic.redir[redir_idx + 1] >> 24) & 0xFF;
-                    if !masked && vector >= 0x20 {
-                        // Single-vCPU guest: deliver to the BSP regardless of the
-                        // logical/physical destination fields Linux programs.
-                        let _ = dest;
-                        let res = part.request_interrupt(0, vector);
-                        if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-                            eprintln!(
-                                "[irq] inj irq={irq} dest={dest} vec={vector:#x} res={res:?}"
-                            );
-                        }
-                    } else if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
-                        eprintln!("[irq] skip irq={irq} entry={entry:#x} masked={masked} vec={vector:#x} dest={dest}");
-                    }
-                }
+                inject_irq(part, vm, irq);
             }
         }
         part.set_registers(
@@ -381,6 +390,10 @@ fn try_emulate_mmio(
     } else {
         let mut val = if is_ioapic {
             vm.ioapic.read(gpa) as u64
+        } else if is_goldfish_as {
+            vm.goldfish_as_read(gpa, mem_size)
+        } else if is_goldfish_pipe {
+            vm.goldfish_pipe_read(gpa, mem_size)
         } else {
             vm.mmio_bus.read_sized(gpa, mem_size).unwrap_or(0)
         };
@@ -414,6 +427,30 @@ fn try_emulate_mmio(
     }
 }
 
+fn inject_irq(part: &WhpxPartition, vm: &VmInstance, irq: u32) {
+    let redir_idx = (irq as usize) * 2;
+    if redir_idx + 1 >= vm.ioapic.redir.len() {
+        return;
+    }
+    let entry = vm.ioapic.redir[redir_idx];
+    let masked = (entry & (1 << 16)) != 0;
+    let vector = entry & 0xFF;
+    let dest = (vm.ioapic.redir[redir_idx + 1] >> 24) & 0xFF;
+    if !masked && vector >= 0x20 {
+        // Single-vCPU guest: deliver to the BSP regardless of the
+        // logical/physical destination fields Linux programs.
+        let _ = dest;
+        let res = part.request_interrupt(0, vector);
+        if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
+            eprintln!("[irq] inj irq={irq} dest={dest} vec={vector:#x} res={res:?}");
+        }
+    } else if std::env::var_os("ZUBERO_PCI_DEBUG").is_some() {
+        eprintln!(
+            "[irq] skip irq={irq} entry={entry:#x} masked={masked} vec={vector:#x} dest={dest}"
+        );
+    }
+}
+
 fn run_exit_loop(
     part: &WhpxPartition,
     vm: &mut VmInstance,
@@ -426,9 +463,24 @@ fn run_exit_loop(
     let mut last_exit = 0u32;
     let pm_start = std::time::Instant::now();
     let deadline = pm_start + run_for;
+    let mut last_vsock_pump = std::time::Instant::now() - std::time::Duration::from_secs(1);
     for _ in 0..max_exits {
         if std::time::Instant::now() >= deadline {
             break;
+        }
+        if last_vsock_pump.elapsed() >= std::time::Duration::from_millis(1)
+            || !vm.vsock.tx_packets.is_empty()
+        {
+            last_vsock_pump = std::time::Instant::now();
+            if let Ok(Some(irq)) = vm.pump_vsock_host() {
+                if std::env::var_os("ZUBERO_VSOCK_DEBUG").is_some() {
+                    eprintln!("[vsock] inject rx irq={irq}");
+                }
+                inject_irq(part, vm, irq);
+            }
+            if !vm.asg_contexts.is_empty() {
+                vm.pump_asg();
+            }
         }
         let exit = part.run_vp(0).map_err(|e| VmmError::Io(e.to_string()))?;
         exits += 1;
@@ -536,13 +588,18 @@ fn run_exit_loop(
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             WHV_RUN_VP_EXIT_REASON_CANCELED => {
-                if stream_stdout {
-                    eprintln!(
-                        "\n[WHPX canceled at rip={:#x} after {exits} exits]",
-                        exit.rip()
-                    );
+                // Periodic host kick or deadline cancellation: only stop once
+                // the requested run duration has elapsed, otherwise loop back
+                // so the host can pump ASG/vsock work and re-enter the guest.
+                if std::time::Instant::now() >= deadline {
+                    if stream_stdout {
+                        eprintln!(
+                            "\n[WHPX canceled at rip={:#x} after {exits} exits]",
+                            exit.rip()
+                        );
+                    }
+                    break;
                 }
-                break;
             }
             other => {
                 let (gpa, gva) = exit.memory_access_addrs();
@@ -641,6 +698,17 @@ pub fn boot_loaded_kernel(
         )
         .map_err(|e| VmmError::Io(e.to_string()))?;
     }
+    let area_region = vm.mem.find_region(
+        crate::goldfish::GOLDFISH_AS_AREA_BASE,
+        crate::goldfish::GOLDFISH_AS_AREA_SIZE as usize,
+    )?;
+    let area_ptr = unsafe { area_region.host_ptr()? };
+    part.map_guest_ram(
+        area_ptr,
+        crate::goldfish::GOLDFISH_AS_AREA_BASE,
+        crate::goldfish::GOLDFISH_AS_AREA_SIZE,
+    )
+    .map_err(|e| VmmError::Io(e.to_string()))?;
     init_long_mode_regs(&part, kernel_addr + 0x200)?;
 
     // Background timer thread: injects periodic PIT IRQ0 into the guest via IOAPIC GSI2.
@@ -691,6 +759,21 @@ pub fn boot_loaded_kernel(
         }
     });
 
+    // Periodic vCPU kick: the guest can spin indefinitely in shared-memory ring
+    // polling (e.g. AddressSpaceStream::speculativeRead waiting for a large
+    // host reply) without generating WHPX exits, starving host-side pumps.
+    let stop_kick = Arc::clone(&stop);
+    let part_kick = Arc::clone(&part);
+    let kicker = std::thread::spawn(move || {
+        while !stop_kick.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if stop_kick.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = part_kick.cancel_vp(0);
+        }
+    });
+
     // Safety watchdog to cancel a blocked run_vp after the boot deadline elapses.
     let stop_wd = Arc::clone(&stop);
     let part_wd = Arc::clone(&part);
@@ -716,6 +799,7 @@ pub fn boot_loaded_kernel(
     );
     stop.store(true, Ordering::Release);
     let _ = timer_thread.join();
+    let _ = kicker.join();
     let _ = watchdog.join();
     res
 }

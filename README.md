@@ -18,12 +18,12 @@ For full design rationale and long-term goals, see [project-zubero-blueprint-v2.
 | :--- | :--- | :--- |
 | 11-crate Rust workspace & CI | Done | `fmt`, `clippy -D warnings`, tests, and release builds pass on Windows & Linux |
 | Windows WHPX live execution | Done | Real 64-bit long-mode payload execution, zero-copy `GuestRegion` GPA mapping, xAPIC, IOAPIC (GSI 0–23), i8254 PIT, ACPI PM timer |
-| Android 15 kernel boot on WHPX | Partial | Boots `Linux 6.6.50-android15` (`kernel-ranchu`) through ACPI, SELinux, drivers, and `initmem` free to Ring 3 `/init` in ~0.44 s; debugging `init[1]` `RDI` upper-32-bit truncation at `0x36ef0b` |
-| VirtIO 1.2 MMIO & block/console/input | Done | `VIRTIO_F_VERSION_1`, persistent `SplitVirtqueue`, scatter-gather file-backed `virtio-blk` (with CoW overlay & `RO`), `virtio-console`, `virtio-input` + IOAPIC IRQ injection |
+| Android 15 boot on WHPX | Done | Boots `Linux 6.6.50-android15` (`kernel-ranchu`) + ramdisk through Ring 3 `/init` to `sys.boot_completed=1`; stable `surfaceflinger`, `zygote64`, and `system_server`; `adb shell` over `virtio-vsock` (host loopback bridge on `127.0.0.1:5555`) |
+| VirtIO 1.2 MMIO & PCI devices | Done | `VIRTIO_F_VERSION_1`, persistent multi-queue `SplitVirtqueue`, scatter-gather file-backed `virtio-blk` (with CoW overlay & `RO`), `virtio-console`, `virtio-vsock`, `virtio-input`, `virtio-balloon`; PCI config mechanism #1 + modern `virtio-pci`; host-side legacy LZ4 multi-frame ramdisk expansion |
+| Goldfish guest graphics plumbing | Done | Goldfish address-space PCI device + allocator usage patch, Goldfish Pipe v2, ASG transport with host `renderControl` responder, vsock qemud sensors (`QEMUD_SENSORS_MASK=0x00ff`) |
 | Multi-process `ZUBR` IPC & snapshots | Done | Continuous `zubero-vmm` + `zubero-gpu-worker` daemons, `zubero-cli control`, dirty-page `ZBSN` snapshot save/restore |
 | Desktop window (`zubero-ui`) | Partial | Headless client + optional zero-dep Win32 GDI window (`--features gui` on Windows) with input forwarding |
-| Native 3D GPU (`rutabaga_gfx` / `virglrenderer`) | Planned | `Software2d` scanout & IPC protocol are implemented; native Venus/Lavapipe linking is not yet wired |
-| Full Android launcher (`sys.boot_completed=1`) | Planned | Target milestone once userspace boot & `virtio-vsock` ADB transport are complete |
+| Native 3D GPU (`rutabaga_gfx` / `virglrenderer`) | Partial | `zubero-gpu-worker` dynamically loads `rutabaga_gfx_ffi` (`rutabaga_init` + resource 3D/blob/submit API) and selects `venus`/`lavapipe`/`gfxstream` via `--backend`, falling back to `Software2d` when the native library, capset, or Vulkan driver is unavailable; requires a host build of `rutabaga_gfx_ffi` + `virglrenderer` (not vendored) |
 
 ---
 
@@ -53,11 +53,11 @@ flowchart LR
 | [`crates/zubero-arch`](crates/zubero-arch) | `x86_64` (E820, Linux `boot_params`, GDT/4-level identity page tables, ACPI RSDP/XSDT/DSDT/FADT/MADT) and `aarch64` (FDT/DTB encoder, GICv3, PL011 UART) |
 | [`crates/zubero-hv`](crates/zubero-hv) | `X86Vcpu` / `Arm64Vcpu` traits, live Windows WHPX backend (`WinHvPlatform.dll`), Linux `/dev/kvm` ioctl backend, macOS HVF contract, and deterministic `software` backend |
 | [`crates/zubero-virtio`](crates/zubero-virtio) | VirtIO 1.2 MMIO transport, `MmioBus`, persistent `SplitVirtqueue`, and devices (`blk` with file/CoW backing & `RO`, `console`, `vsock`, `input`, `balloon`, `net`, `snd`) |
-| [`crates/zubero-android`](crates/zubero-android) | `boot.img` (v0–v4) & `vendor_boot.img` (v3–v4) parsers, `bzImage` parser, `bootconfig` builder, streaming `simg` unsparser (`unsparse_to_file`), and 24-byte ADB-over-`vsock` framing |
+| [`crates/zubero-android`](crates/zubero-android) | `boot.img` (v0–v4) & `vendor_boot.img` (v3–v4) parsers, legacy LZ4 multi-frame `ramdisk.img` decompression, `bzImage` parser, `bootconfig` builder, streaming `simg` unsparser (`unsparse_to_file`), and 24-byte ADB-over-`vsock` framing |
 | [`crates/zubero-gpu-proto`](crates/zubero-gpu-proto) | Versioned `ZUBR` binary framing for `ControlRequest`/`ControlResponse`, `GpuCommand`/`GpuResponse`, and display handle descriptors |
-| [`crates/zubero-gpu-worker`](crates/zubero-gpu-worker) | Sandboxed GPU worker TCP server, `Software2d` RGBA8 scanout framebuffer, backend selector (`Venus`, `Lavapipe`, optional `gfxstream`) |
+| [`crates/zubero-gpu-worker`](crates/zubero-gpu-worker) | Sandboxed GPU worker TCP server, `Software2d` RGBA8 scanout framebuffer, dynamic `rutabaga_gfx_ffi` FFI runtime (`Venus`, `Lavapipe`, `Gfxstream`) with runtime fallback to `Software2d` |
 | [`crates/zubero-guestd`](crates/zubero-guestd) | Minimal guest daemon coordinating display blank, quiesced suspend/resume, and shutdown over `vsock` port `5566` |
-| [`crates/zubero-vmm`](crates/zubero-vmm) | Core VMM orchestrator, kernel/`boot.img` loader, WHPX run loop (`COM1`, `i8254 PIT`, `IOAPIC`, ACPI PM timer, watchdog cancel), control IPC server, and `ZBSN` snapshots |
+| [`crates/zubero-vmm`](crates/zubero-vmm) | Core VMM orchestrator, kernel/`boot.img`/ramdisk loader, WHPX run loop (`COM1`, `i8254 PIT`, `IOAPIC`, ACPI PM timer, watchdog cancel), PCI + modern `virtio-pci`, Goldfish address-space/pipe/ASG host, vsock qemud sensors + ADB bridge, control IPC server, and `ZBSN` snapshots |
 | [`crates/zubero-cli`](crates/zubero-cli) | Headless CLI controller (`info`, `version`, `inspect-boot`, `unsparse`, `boot`, `whpx-smoke`, `control`) |
 | [`crates/zubero-ui`](crates/zubero-ui) | Headless UI state (`FrameStats`, `SensorState`, `KeymapConfig`), `ZUBR` IPC client, and optional Win32 GDI window (`--features gui`) |
 | [`aosp/device/zubero/virt`](aosp/device/zubero/virt) | AOSP device tree scaffold (`BoardConfig.mk`, `device.mk`, `init.zubero.rc`, SELinux policy, image fetch scripts) |
@@ -138,7 +138,7 @@ cargo run --release -p zubero-cli -- boot \
   --run-seconds 15
 ```
 
-> **Note:** Android 15 (`kernel-ranchu`) currently boots into Ring 3 `/init` on WHPX and then hits a known `RDI` upper-32-bit truncation segfault at `0x36ef0b` that is under active investigation.
+> **Note:** On Windows WHPX, Android 15 (`kernel-ranchu`) boots to `sys.boot_completed=1` using the `asg` graphics transport, multi-queue `virtio-pci` devices, writable CoW disk attachments, and host decompression of the stock legacy-LZ4 multi-frame `ramdisk.img`. `adb shell` is exposed through the host vsock-to-TCP bridge (`adb connect 127.0.0.1:5555`). Set `ZUBERO_GFX_DEBUG=1` or `ZUBERO_VSOCK_DEBUG=1` for Goldfish/ASG or vsock bridge tracing.
 
 ---
 
@@ -179,9 +179,22 @@ cargo run --release -p zubero-ui --features gui -- \
 Run the standalone GPU worker or guest daemon:
 
 ```bash
+# Pure-Rust 2D scanout (default)
 cargo run --release -p zubero-gpu-worker -- --listen 127.0.0.1:17700
+
+# Native VirGL/Venus or Lavapipe via dynamic rutabaga_gfx_ffi loading
+# (set ZUBERO_RUTABAGA_LIB to the shared library path, or pass --rutabaga-lib)
+cargo run --release -p zubero-gpu-worker -- --listen 127.0.0.1:17700 --backend venus
+cargo run --release -p zubero-gpu-worker -- --backend lavapipe --rutabaga-lib path/to/rutabaga_gfx_ffi.dll
+
 cargo run --release -p zubero-guestd -- --listen 127.0.0.1:5566
 ```
+
+`--backend` accepts `software2d`, `venus`, `lavapipe`, or `gfxstream`. Native
+backends probe `rutabaga_gfx_ffi` at runtime and report a clear fallback reason
+if the shared library, required capset, or Vulkan driver is unavailable; the
+worker then serves `Software2d` instead of failing. `--backend lavapipe` honors
+`ZUBERO_LAVAPIPE_ICD` for selecting a Lavapipe Vulkan ICD JSON.
 
 ---
 
@@ -207,9 +220,7 @@ cargo clippy -p zubero-ui --features gui --all-targets -- -D warnings
 
 ## Roadmap
 
-- Resolve the Android 15 `init[1]` Ring 3 `RDI` truncation on Windows WHPX.
-- Complete full Android boot to `sys.boot_completed=1` with `adb shell` over `virtio-vsock`.
-- Wire `rutabaga_gfx` + `virglrenderer` (`Venus` / `Lavapipe`) into `zubero-gpu-worker`.
+- Ship or document reproducible host builds of `rutabaga_gfx_ffi` + `virglrenderer` (with Venus/Lavapipe Vulkan drivers) on Windows and Linux for native 3D acceleration in `zubero-gpu-worker`.
 - Expand `zubero-ui` with cross-platform GPU-accelerated presentation and interactive HUD controls.
 - Exercise the `/dev/kvm` execution loop end-to-end on bare-metal or nested-virtualization Linux hardware.
 

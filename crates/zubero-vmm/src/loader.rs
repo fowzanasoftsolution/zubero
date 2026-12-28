@@ -71,7 +71,15 @@ pub fn load_x86_64_kernel_with_bootconfig(
     let kernel_addr = x86_64::layout::KERNEL_START;
     mem.write_bytes(kernel_addr, payload)?;
 
-    let effective_initrd = initrd_bytes.or(embedded_initrd);
+    let raw_initrd = initrd_bytes.or(embedded_initrd);
+    let decompressed_initrd = match raw_initrd {
+        Some(rd) if zubero_android::is_lz4_legacy_ramdisk(rd) => Some(
+            zubero_android::decompress_lz4_legacy_ramdisk(rd)
+                .map_err(|e| VmmError::InvalidConfig(format!("initrd: {e}")))?,
+        ),
+        _ => None,
+    };
+    let effective_initrd = decompressed_initrd.as_deref().or(raw_initrd);
     let has_bc = bootconfig.is_some_and(|bc| !bc.is_empty());
     let (initrd_addr, initrd_size) = if effective_initrd.is_some() || has_bc {
         let mut total = effective_initrd.map_or(0, <[u8]>::len);
@@ -194,6 +202,37 @@ mod tests {
         let mut rd = [0u8; 6];
         mem.read_bytes(loaded.initrd_addr, &mut rd).unwrap();
         assert_eq!(&rd, b"INITRD");
+    }
+
+    #[test]
+    fn expands_legacy_lz4_ramdisk_frames_before_loading() {
+        let mut bz = vec![0u8; 4096];
+        bz[0x1F1] = 2;
+        bz[0x202..0x206].copy_from_slice(&BZIMAGE_HDRS_MAGIC.to_le_bytes());
+
+        let frame = |payload: &[u8]| {
+            let mut block = Vec::new();
+            block.push((payload.len() as u8) << 4);
+            block.extend_from_slice(payload);
+            let mut out = Vec::new();
+            out.extend_from_slice(&zubero_android::LZ4_LEGACY_MAGIC.to_le_bytes());
+            out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+            out.extend_from_slice(&block);
+            out
+        };
+        let mut ramdisk = frame(b"INIT");
+        ramdisk.extend_from_slice(&frame(b"RD!!"));
+
+        let ram = 8 * 1024 * 1024;
+        let mut mem = GuestMemoryMap::new();
+        mem.add_region(GuestRegion::new(0, ram, true).unwrap())
+            .unwrap();
+        let loaded =
+            load_x86_64_kernel(&mut mem, ram as u64, &bz, Some(&ramdisk), "console=ttyS0").unwrap();
+        assert_eq!(loaded.initrd_size, 8);
+        let mut rd = [0u8; 8];
+        mem.read_bytes(loaded.initrd_addr, &mut rd).unwrap();
+        assert_eq!(&rd, b"INITRD!!");
     }
 
     #[test]
