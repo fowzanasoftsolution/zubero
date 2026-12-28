@@ -4,6 +4,8 @@ pub mod asg;
 pub mod goldfish;
 pub mod goldfish_pipe;
 pub mod ioapic;
+#[cfg(target_os = "linux")]
+pub mod kvm_runner;
 pub mod loader;
 pub mod pci;
 pub mod pit;

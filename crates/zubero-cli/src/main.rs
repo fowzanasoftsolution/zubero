@@ -4,12 +4,10 @@ use std::net::TcpStream;
 use zubero_android::{BootImageHeader, VendorBootHeader};
 use zubero_arch::GuestArch;
 use zubero_gpu_proto::{read_frame, write_frame, ControlRequest, ControlResponse};
-#[cfg(target_os = "windows")]
 use zubero_gpu_proto::{GpuCommand, GpuResponse};
 use zubero_hv::probe_host;
 use zubero_vmm::{VmConfig, VmInstance};
 
-#[cfg(target_os = "windows")]
 fn send_gpu_command(addr: &str, cmd: &GpuCommand) -> Result<GpuResponse, String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
@@ -18,7 +16,6 @@ fn send_gpu_command(addr: &str, cmd: &GpuCommand) -> Result<GpuResponse, String>
     GpuResponse::decode(&raw).map_err(|e| e.to_string())
 }
 
-#[cfg(target_os = "windows")]
 fn wait_for_gpu(addr: &str) -> bool {
     for _ in 0..40 {
         if matches!(
@@ -34,7 +31,6 @@ fn wait_for_gpu(addr: &str) -> bool {
 
 /// Spawn `zubero-gpu-worker --listen 127.0.0.1:0` and return the child plus
 /// the ephemeral listen address parsed from its startup output.
-#[cfg(target_os = "windows")]
 fn spawn_gpu_worker(path: &str) -> Result<(std::process::Child, String), String> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
@@ -73,7 +69,6 @@ fn spawn_gpu_worker(path: &str) -> Result<(std::process::Child, String), String>
 /// Forward guest framebuffers to `zubero-gpu-worker` from a background thread
 /// so rendering/IPC latency never stalls the vCPU exit loop. Intermediate
 /// frames are dropped when the worker cannot keep up.
-#[cfg(target_os = "windows")]
 fn spawn_frame_forwarder(addr: String) -> std::sync::mpsc::SyncSender<(u32, u32, Vec<u8>)> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
     std::thread::spawn(move || {
@@ -107,7 +102,9 @@ fn print_usage() {
            zubero-cli ramdisk repack <input.img> <output.img>\n\
            zubero-cli ramdisk prepare <stock-ramdisk.img> <prepared.img>\n\
            zubero-cli boot [--arch x86_64|aarch64] [--memory-mb N] [--vcpus N] [--dry-run]\n\
-             [--gpu host:port] [--spawn-gpu-worker path]\n\
+             [--run-whpx|--run-kvm] [--run-seconds N] [--gpu host:port] [--spawn-gpu-worker path]\n\
+           zubero-cli whpx-smoke\n\
+           zubero-cli kvm-smoke\n\
            zubero-cli control <host:port> <ping|status|pause|resume|stop>",
         env!("CARGO_PKG_VERSION")
     );
@@ -219,6 +216,7 @@ fn main() {
             let mut disk_paths: Vec<String> = Vec::new();
             let mut use_bootconfig = false;
             let mut run_whpx = false;
+            let mut run_kvm = false;
             let mut run_seconds: u64 = 120;
             let mut gpu_addr: Option<String> = None;
             let mut spawn_gpu_worker_path: Option<String> = None;
@@ -283,6 +281,7 @@ fn main() {
                     }
                     "--dry-run" => {}
                     "--run-whpx" => run_whpx = true,
+                    "--run-kvm" => run_kvm = true,
                     "--gpu" => {
                         if let Some(a) = args.get(i + 1) {
                             gpu_addr = Some(a.clone());
@@ -300,6 +299,10 @@ fn main() {
                 i += 1;
             }
             #[cfg(not(target_os = "windows"))]
+            let _ = run_whpx;
+            #[cfg(not(target_os = "linux"))]
+            let _ = run_kvm;
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             let _ = (run_seconds, &gpu_addr, &spawn_gpu_worker_path);
             let ram_bytes = cfg.memory_mb * 1024 * 1024;
             let mut cmdline = cfg.cmdline.clone();
@@ -416,6 +419,70 @@ fn main() {
                         eprintln!("--run-whpx is only supported on Windows");
                     }
                 }
+                if run_kvm {
+                    #[cfg(target_os = "linux")]
+                    {
+                        println!(
+                            "starting kernel at {:#x} on KVM...",
+                            loaded.kernel_addr + 0x200
+                        );
+                        let mut worker_child: Option<std::process::Child> = None;
+                        let resolved_gpu = if let Some(addr) = gpu_addr.clone() {
+                            Some(addr)
+                        } else if let Some(path) = spawn_gpu_worker_path.as_deref() {
+                            match spawn_gpu_worker(path) {
+                                Ok((child, addr)) => {
+                                    worker_child = Some(child);
+                                    Some(addr)
+                                }
+                                Err(e) => {
+                                    eprintln!("[gpu] {e}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let gpu_tx = resolved_gpu.and_then(|addr| {
+                            if wait_for_gpu(&addr) {
+                                Some(spawn_frame_forwarder(addr))
+                            } else {
+                                eprintln!(
+                                    "[gpu] worker at {addr} is not reachable; continuing without frame streaming"
+                                );
+                                None
+                            }
+                        });
+                        let mut on_frame = |width: u32, height: u32, pixels: &[u8]| {
+                            if let Some(tx) = &gpu_tx {
+                                let _ = tx.try_send((width, height, pixels.to_vec()));
+                            }
+                        };
+                        let result = zubero_vmm::kvm_runner::boot_loaded_kernel_with_frames(
+                            &mut vm,
+                            loaded.kernel_addr,
+                            ram_bytes as usize,
+                            200_000_000,
+                            run_seconds,
+                            Some(&mut on_frame),
+                        );
+                        drop(gpu_tx);
+                        if let Some(mut child) = worker_child {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        match result {
+                            Ok((exits, _)) => {
+                                println!("\n[KVM stopped cleanly after {exits} exits]")
+                            }
+                            Err(e) => eprintln!("\n[KVM exited: {e}]"),
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        eprintln!("--run-kvm is only supported on Linux hosts with /dev/kvm");
+                    }
+                }
             }
             println!(
                 "vm ready: arch={:?} backend={} memory={} MiB vcpus={} dirty_pages={}",
@@ -453,6 +520,35 @@ fn main() {
             #[cfg(not(target_os = "windows"))]
             {
                 println!("whpx-smoke is only available on Windows hosts");
+            }
+        }
+        "kvm-smoke" => {
+            #[cfg(target_os = "linux")]
+            {
+                let mut vm = VmInstance::new(VmConfig {
+                    memory_mb: 4,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("vm init failed: {e}");
+                    std::process::exit(1);
+                });
+                let code: &[u8] = &[
+                    0xBA, 0xF8, 0x03, 0x00, 0x00, 0x8B, 0x86, 0x02, 0x02, 0x00, 0x00, 0xEE, 0xC1,
+                    0xE8, 0x08, 0xEE, 0xC1, 0xE8, 0x08, 0xEE, 0xC1, 0xE8, 0x08, 0xEE, 0xF4,
+                ];
+                let out = zubero_vmm::kvm_runner::run_long_mode_payload(
+                    &mut vm, 0x2_0000, code, 0x10_0000, 16,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("kvm-smoke failed: {e}");
+                    std::process::exit(1);
+                });
+                println!("kvm-smoke (64-bit long mode): serial={out:?}");
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                println!("kvm-smoke is only available on Linux hosts with /dev/kvm");
             }
         }
         "control" => {
